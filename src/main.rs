@@ -168,6 +168,7 @@ struct Snow {
     drift: Vec<f32>, // высота снега в каждом столбце
     floor: i32,      // верх панели задач
     cursor_x: i32,
+    under: Vec<f32>, // насколько столбец нижнего сугроба приглушён окном, 0..1
     windows: HashMap<isize, ledges::Saved>,
     clumps: Vec<Clump>,
     flakes: Vec<Flake>,
@@ -294,10 +295,18 @@ impl Snow {
             }
             true
         });
-        let under: Vec<f32> = (0..w).map(|x| covered(x as f32, self.floor as f32 - 2.0) as u8 as f32).collect();
-        drifts(buf, w, h, 0, self.floor, &self.drift, None, Some(&smooth(&under)), t);
-        for l in &ledges {
-            drifts(buf, w, h, l.left, l.top, &l.snow, Some(&l.open), None, t);
+        // к новому значению подходим примерно за треть секунды, без скачков
+        let step = dt / 0.3;
+        for (x, k) in self.under.iter_mut().enumerate() {
+            let target = covered(x as f32, self.floor as f32 - 2.0) as u8 as f32;
+            *k += (target - *k).clamp(-step, step);
+        }
+        drifts(buf, w, h, 0, self.floor, &self.drift, None, Some(&smooth(&self.under)), t);
+        for l in &mut ledges {
+            // на открывшемся окне шапка вырастает, а не выскакивает
+            l.age = (l.age + dt / 0.35).min(1.0);
+            let grown: Vec<f32> = l.snow.iter().map(|v| v * l.age * l.age).collect();
+            drifts(buf, w, h, l.left, l.top, &grown, Some(&l.open), None, t);
         }
 
         for f in &mut self.flakes {
@@ -455,7 +464,7 @@ fn main() {
         }
         let now = Instant::now();
         SNOW.with(|s| {
-            *s.borrow_mut() = Some(Snow { clumps: Vec::new(), windows: HashMap::new(), cursor_x: 0, drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
+            *s.borrow_mut() = Some(Snow { clumps: Vec::new(), windows: HashMap::new(), cursor_x: 0, under: vec![0.0; w as usize], drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
         });
 
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);

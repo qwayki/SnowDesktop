@@ -7,9 +7,9 @@ const MAX: f32 = 14.0;
 struct Win { hwnd: HWND, rect: RECT, ledge: bool, cover: bool }
 
 // что лежало на окне в прошлом кадре
-pub struct Saved { pub left: i32, pub top: i32, pub snow: Vec<f32> }
+pub struct Saved { pub age: f32, pub left: i32, pub top: i32, pub snow: Vec<f32> }
 
-pub struct Ledge { pub left: i32, pub top: i32, pub snow: Vec<f32>, pub open: Vec<bool>, key: isize }
+pub struct Ledge { pub age: f32, pub left: i32, pub top: i32, pub snow: Vec<f32>, pub open: Vec<bool>, key: isize }
 
 unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
     let list = &mut *(lp as *mut Vec<Win>);
@@ -61,9 +61,9 @@ pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Ve
             }
         }
         let key = win.hwnd as isize;
-        let mut snow = store.remove(&key).map(|s| s.snow).unwrap_or_default();
+        let (age, mut snow) = store.remove(&key).map(|s| (s.age, s.snow)).unwrap_or_default();
         snow.resize(width, 0.0);
-        out.push(Ledge { left, top, snow, open, key });
+        out.push(Ledge { age, left, top, snow, open, key });
     }
     let covers = wins.iter().filter(|w| w.cover).map(|w| w.rect).collect();
     (out, store.drain().map(|(_, s)| s).collect(), covers)
@@ -111,6 +111,6 @@ impl Ledge {
     }
 
     pub fn save(self, store: &mut HashMap<isize, Saved>) {
-        store.insert(self.key, Saved { left: self.left, top: self.top, snow: self.snow });
+        store.insert(self.key, Saved { age: self.age, left: self.left, top: self.top, snow: self.snow });
     }
 }
