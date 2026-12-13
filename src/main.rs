@@ -22,6 +22,15 @@ fn put(buf: &mut [u32], w: i32, h: i32, x: i32, y: i32, a: f32) {
     }
 }
 
+// низ рабочей области: там, где начинается панель задач снизу
+fn work_floor(screen_h: i32) -> i32 {
+    unsafe {
+        let mut work: RECT = mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
+        if work.bottom > 0 { work.bottom } else { screen_h }
+    }
+}
+
 struct Rng(u32);
 impl Rng {
     fn next(&mut self) -> f32 {
@@ -80,6 +89,7 @@ struct Snow {
     sprites: Vec<Sprite>,
     drift: Vec<f32>, // высота снега в каждом столбце
     floor: i32,      // верх панели задач
+    cursor_x: i32,
     flakes: Vec<Flake>,
     pixels: *mut u32,
     dc: HDC,
@@ -99,6 +109,34 @@ impl Snow {
         let (w, h) = (self.w, self.h);
         let buf = unsafe { std::slice::from_raw_parts_mut(self.pixels, (w * h) as usize) };
         buf.fill(0);
+
+        // панель задач могли переставить на лету
+        self.floor = work_floor(h);
+
+        // мышка разгребает сугроб; клики не перехватываем, только смотрим на курсор
+        let mut c = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut c) };
+        let moved = c.x - self.cursor_x;
+        self.cursor_x = c.x;
+        if moved != 0 && c.x >= 0 && c.x < w && c.y < self.floor {
+            let depth = (self.floor - c.y) as f32;
+            let mut dug = 0.0;
+            for d in -20i32..=20 {
+                let i = c.x + d;
+                if i >= 0 && i < w {
+                    // ямка круглая: по краям выше, чем под курсором
+                    let keep = depth + (d as f32 / 20.0).powi(2) * 20.0;
+                    let extra = (self.drift[i as usize] - keep).max(0.0);
+                    self.drift[i as usize] -= extra;
+                    dug += extra;
+                }
+            }
+            // выкопанное сгребаем вперёд по движению
+            for d in 21..=50 {
+                let i = (c.x + d * moved.signum()).clamp(0, w - 1) as usize;
+                self.drift[i] = (self.drift[i] + dug / 30.0).min(DRIFT_MAX);
+            }
+        }
 
         // осыпаем слишком крутые склоны
         for i in 0..self.drift.len() - 1 {
@@ -242,9 +280,7 @@ fn main() {
         }
         SelectObject(dc, bmp);
 
-        let mut work: RECT = mem::zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
-        let floor = if work.bottom > 0 { work.bottom } else { h };
+        let floor = work_floor(h);
 
         let mut rng = Rng(0x9E37_79B9);
         let flakes = (0..COUNT)
@@ -266,7 +302,7 @@ fn main() {
         }
         let now = Instant::now();
         SNOW.with(|s| {
-            *s.borrow_mut() = Some(Snow { drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
+            *s.borrow_mut() = Some(Snow { cursor_x: 0, drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
         });
 
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
