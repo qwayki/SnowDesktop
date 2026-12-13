@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use std::{cell::RefCell, mem, ptr, time::{Duration, Instant}};
+use std::{cell::RefCell, mem, ptr, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Dwm::DwmFlush, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
@@ -9,6 +9,8 @@ use windows_sys::Win32::{
 // Крутилки
 const COUNT: usize = 450;
 const WIND: f32 = 12.0;
+const DRIFT_MAX: f32 = 45.0; // предельная высота сугроба, px
+const DRIFT_GROW: f32 = 2.2; // сколько добавляет одна снежинка
 
 fn put(buf: &mut [u32], w: i32, h: i32, x: i32, y: i32, a: f32) {
     if x >= 0 && y >= 0 && x < w && y < h {
@@ -76,6 +78,8 @@ fn sprite(r: f32, kind: usize, turn: usize) -> Sprite {
 
 struct Snow {
     sprites: Vec<Sprite>,
+    drift: Vec<f32>, // высота снега в каждом столбце
+    floor: i32,      // верх панели задач
     flakes: Vec<Flake>,
     pixels: *mut u32,
     dc: HDC,
@@ -96,13 +100,44 @@ impl Snow {
         let buf = unsafe { std::slice::from_raw_parts_mut(self.pixels, (w * h) as usize) };
         buf.fill(0);
 
+        // осыпаем слишком крутые склоны
+        for i in 0..self.drift.len() - 1 {
+            let diff = self.drift[i] - self.drift[i + 1];
+            if diff.abs() > 0.8 {
+                let flow = (diff.abs() - 0.8) * 0.5 * diff.signum();
+                self.drift[i] -= flow;
+                self.drift[i + 1] += flow;
+            }
+        }
+        for (x, &height) in self.drift.iter().enumerate() {
+            let top = self.floor as f32 - height;
+            for y in top.floor() as i32..self.floor.min(h) {
+                // верхний пиксель полупрозрачный, чтобы край был гладким
+                let a = ((y as f32 + 1.0 - top).clamp(0.0, 1.0) * 240.0) as u32;
+                if y >= 0 && a > 0 {
+                    // чем глубже, тем чуть синее
+                    let shade = ((y as f32 - top) as u32).min(30);
+                    let (r, g, b) = (a * (250 - shade) / 255, a * (252 - shade / 2) / 255, a);
+                    buf[(y * w) as usize + x] = a << 24 | r << 16 | g << 8 | b;
+                }
+            }
+        }
+
         for f in &mut self.flakes {
             // дальние снежинки медленнее, мельче и бледнее
             let sway = (t * f.freq + f.phase).sin() * 14.0 * f.depth;
             f.x = (f.x + (wind * f.depth + sway) * dt).rem_euclid(w as f32);
             f.y += (18.0 + 70.0 * f.depth) * dt;
-            if f.y > h as f32 + 5.0 {
-                f.y = -5.0;
+            let col = (f.x as usize).min(self.drift.len() - 1);
+            if f.y >= self.floor as f32 - self.drift[col] {
+                // легла в сугроб: добавляем горку и запускаем снежинку сверху
+                for d in -8i32..=8 {
+                    let i = (col as i32 + d).clamp(0, w - 1) as usize;
+                    let bump = DRIFT_GROW * f.depth * (1.0 - (d as f32 / 9.0).powi(2));
+                    self.drift[i] = (self.drift[i] + bump).min(DRIFT_MAX);
+                }
+                f.y = -10.0;
+                f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
             }
             let alpha = 90.0 + 160.0 * f.depth;
             if f.depth < 0.45 {
@@ -153,10 +188,23 @@ impl Snow {
     }
 }
 
+static ON_TOP: AtomicBool = AtomicBool::new(true);
+
 thread_local!(static SNOW: RefCell<Option<Snow>> = RefCell::new(None));
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // Ctrl+Alt+D: поверх всех окон <-> только на рабочем столе
+        WM_HOTKEY if wp == 2 => {
+            let top = !ON_TOP.fetch_xor(true, Ordering::Relaxed);
+            let z = if top { HWND_TOPMOST } else { HWND_BOTTOM };
+            // из topmost вниз надо уходить в два шага
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            if !top {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            }
+            SetWindowPos(hwnd, z, 0, 0, 0, 0, flags);
+        }
         WM_HOTKEY | WM_DESTROY => PostQuitMessage(0),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -194,6 +242,10 @@ fn main() {
         }
         SelectObject(dc, bmp);
 
+        let mut work: RECT = mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
+        let floor = if work.bottom > 0 { work.bottom } else { h };
+
         let mut rng = Rng(0x9E37_79B9);
         let flakes = (0..COUNT)
             .map(|_| Flake {
@@ -214,11 +266,12 @@ fn main() {
         }
         let now = Instant::now();
         SNOW.with(|s| {
-            *s.borrow_mut() = Some(Snow { sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
+            *s.borrow_mut() = Some(Snow { drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
         });
 
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT, b'S' as u32);
+        RegisterHotKey(hwnd, 2, MOD_CONTROL | MOD_ALT, b'D' as u32);
 
         let mut msg: MSG = mem::zeroed();
         loop {
