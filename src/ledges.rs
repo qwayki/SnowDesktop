@@ -6,6 +6,9 @@ const MAX: f32 = 14.0;
 
 struct Win { hwnd: HWND, rect: RECT, ledge: bool }
 
+// что лежало на окне в прошлом кадре
+pub struct Saved { pub left: i32, pub top: i32, pub snow: Vec<f32> }
+
 pub struct Ledge { pub left: i32, pub top: i32, pub snow: Vec<f32>, pub open: Vec<bool>, key: isize }
 
 unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
@@ -35,10 +38,10 @@ unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
 }
 
 // окна идут сверху вниз по z-порядку, поэтому всё раньше в списке перекрывает
-pub fn scan(store: &mut HashMap<isize, Vec<f32>>, screen_w: i32) -> Vec<Ledge> {
+// второе значение: снег окон, которые закрыли, свернули или развернули
+pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Vec<Saved>) {
     let mut wins: Vec<Win> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
-    store.retain(|&k, _| unsafe { IsWindow(k as *mut _) } != 0);
     let mut out = Vec::new();
     for (n, win) in wins.iter().enumerate().filter(|(_, w)| w.ledge) {
         let (left, right, top) = (win.rect.left.max(0), win.rect.right.min(screen_w), win.rect.top);
@@ -56,11 +59,11 @@ pub fn scan(store: &mut HashMap<isize, Vec<f32>>, screen_w: i32) -> Vec<Ledge> {
             }
         }
         let key = win.hwnd as isize;
-        let mut snow = store.remove(&key).unwrap_or_default();
+        let mut snow = store.remove(&key).map(|s| s.snow).unwrap_or_default();
         snow.resize(width, 0.0);
         out.push(Ledge { left, top, snow, open, key });
     }
-    out
+    (out, store.drain().map(|(_, s)| s).collect())
 }
 
 impl Ledge {
@@ -84,7 +87,7 @@ impl Ledge {
         true
     }
 
-    pub fn save(self, store: &mut HashMap<isize, Vec<f32>>) {
-        store.insert(self.key, self.snow);
+    pub fn save(self, store: &mut HashMap<isize, Saved>) {
+        store.insert(self.key, Saved { left: self.left, top: self.top, snow: self.snow });
     }
 }

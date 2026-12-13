@@ -101,12 +101,16 @@ fn sprite(r: f32, kind: usize, turn: usize) -> Sprite {
     Sprite { side, a }
 }
 
+// комок снега, осыпающийся с пропавшего окна
+struct Clump { x: f32, y: f32, vx: f32, vy: f32, r: f32, amount: f32 }
+
 struct Snow {
     sprites: Vec<Sprite>,
     drift: Vec<f32>, // высота снега в каждом столбце
     floor: i32,      // верх панели задач
     cursor_x: i32,
-    windows: HashMap<isize, Vec<f32>>,
+    windows: HashMap<isize, ledges::Saved>,
+    clumps: Vec<Clump>,
     flakes: Vec<Flake>,
     pixels: *mut u32,
     dc: HDC,
@@ -177,7 +181,46 @@ impl Snow {
         for (x, &height) in self.drift.iter().enumerate() {
             column(buf, w, h, x as i32, self.floor, height);
         }
-        let mut ledges = ledges::scan(&mut self.windows, w);
+        let (mut ledges, fallen) = ledges::scan(&mut self.windows, w);
+        for old in fallen {
+            for (i, part) in old.snow.chunks(3).enumerate() {
+                let amount: f32 = part.iter().sum();
+                if amount < 2.0 {
+                    continue;
+                }
+                let n = i as f32 * 2.4; // разброс без генератора случайных чисел
+                self.clumps.push(Clump {
+                    x: (old.left + i as i32 * 3) as f32,
+                    y: old.top as f32 - amount / 6.0,
+                    vx: n.sin() * 18.0,
+                    vy: n.cos() * 40.0,
+                    r: (amount / 12.0).clamp(1.2, 3.5),
+                    amount,
+                });
+            }
+        }
+        let (drift, floor) = (&mut self.drift, self.floor as f32);
+        self.clumps.retain_mut(|c| {
+            c.vy += 600.0 * dt;
+            c.x += c.vx * dt;
+            c.y += c.vy * dt;
+            let col = (c.x as i32).clamp(0, w - 1);
+            if c.y >= floor - drift[col as usize] {
+                // упал: размазываем по сугробу
+                for d in -3..=3 {
+                    let i = (col + d).clamp(0, w - 1) as usize;
+                    drift[i] = (drift[i] + c.amount / 7.0).min(DRIFT_MAX);
+                }
+                return false;
+            }
+            for py in (c.y - c.r - 1.0) as i32..=(c.y + c.r + 1.0) as i32 {
+                for px in (c.x - c.r - 1.0) as i32..=(c.x + c.r + 1.0) as i32 {
+                    let d = (px as f32 + 0.5 - c.x).hypot(py as f32 + 0.5 - c.y);
+                    put(buf, w, h, px, py, (c.r + 0.5 - d).clamp(0.0, 1.0) * 235.0);
+                }
+            }
+            true
+        });
         for l in &ledges {
             for (i, &height) in l.snow.iter().enumerate() {
                 if l.open[i] {
@@ -336,7 +379,7 @@ fn main() {
         }
         let now = Instant::now();
         SNOW.with(|s| {
-            *s.borrow_mut() = Some(Snow { windows: HashMap::new(), cursor_x: 0, drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
+            *s.borrow_mut() = Some(Snow { clumps: Vec::new(), windows: HashMap::new(), cursor_x: 0, drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
         });
 
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
