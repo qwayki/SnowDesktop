@@ -33,18 +33,60 @@ fn work_floor(screen_h: i32) -> i32 {
     }
 }
 
-fn column(buf: &mut [u32], w: i32, h: i32, x: i32, base: i32, height: f32) {
-    let top = base as f32 - height;
-    for y in (top.floor() as i32).max(0)..base.min(h) {
-        // верхний пиксель полупрозрачный, чтобы край был гладким
-        let a = ((y as f32 + 1.0 - top).clamp(0.0, 1.0) * 240.0) as u32;
-        if a > 0 {
-            // чем глубже, тем чуть синее
-            let shade = ((y as f32 - top) as u32).min(30);
-            let (r, g) = (a * (250 - shade) / 255, a * (252 - shade / 2) / 255);
-            buf[(y * w + x) as usize] = a << 24 | r << 16 | g << 8 | a;
+// один столбик сугроба: свет сверху-слева, синие тени в глубине, зерно и искры
+fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], open: Option<&[bool]>, t: f32) {
+    let soft = smooth(snow);
+    for (i, &height) in soft.iter().enumerate() {
+        let x = left + i as i32;
+        if x < 0 || x >= w || open.is_some_and(|o| !o[i]) {
+            continue;
+        }
+        // склон, повёрнутый к свету, ярче, противоположный темнее
+        let slope = (soft[(i + 4).min(soft.len() - 1)] - soft[i.saturating_sub(4)]).clamp(-4.0, 4.0) / 4.0;
+        let top = base as f32 - height;
+        for y in (top.floor() as i32).max(0)..base.min(h) {
+            let a = (y as f32 + 1.0 - top).clamp(0.0, 1.0) * 245.0;
+            if a < 1.0 {
+                continue;
+            }
+            let depth = y as f32 - top;
+            // 0 у освещённой кромки, 1 в тени
+            let shade = ((depth - 1.5) / 22.0 - slope * 0.25).clamp(0.0, 1.0);
+            // зерно привязано к пикселю, поэтому не мельтешит
+            let n = noise(x, y - base);
+            let grain = (n % 13) as f32 - 6.0;
+            let mut c = [255.0 - 85.0 * shade, 255.0 - 62.0 * shade, 255.0 - 22.0 * shade].map(|v| v + grain);
+            if n % 211 == 0 {
+                // искорка: коротко вспыхивает в своё время
+                let glint = (t * 1.7 + (n >> 8) as f32 % 6.28).sin().max(0.0).powi(12);
+                c = c.map(|v| v + (255.0 - v) * glint);
+                if glint < 0.2 {
+                    c = c.map(|v| v - 18.0);
+                }
+            }
+            let [r, g, b] = c.map(|v| (v.clamp(0.0, 255.0) * a / 255.0) as u32);
+            buf[(y * w + x) as usize] = (a as u32) << 24 | r << 16 | g << 8 | b;
         }
     }
+}
+
+fn noise(x: i32, y: i32) -> u32 {
+    let n = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+    (n ^ (n >> 13)).wrapping_mul(1_274_126_177) >> 7
+}
+
+// среднее по соседям: острые зубцы превращаются в округлые горки
+fn smooth(v: &[f32]) -> Vec<f32> {
+    const R: usize = 7;
+    let pass = |v: &[f32]| -> Vec<f32> {
+        (0..v.len())
+            .map(|i| {
+                let part = &v[i.saturating_sub(R)..(i + R + 1).min(v.len())];
+                part.iter().sum::<f32>() / part.len() as f32
+            })
+            .collect()
+    };
+    pass(&pass(v))
 }
 
 struct Rng(u32);
@@ -178,9 +220,7 @@ impl Snow {
                 self.drift[i + 1] += flow;
             }
         }
-        for (x, &height) in self.drift.iter().enumerate() {
-            column(buf, w, h, x as i32, self.floor, height);
-        }
+        drifts(buf, w, h, 0, self.floor, &self.drift, None, t);
         let (mut ledges, fallen) = ledges::scan(&mut self.windows, w);
         for old in fallen {
             for (i, part) in old.snow.chunks(3).enumerate() {
@@ -222,11 +262,7 @@ impl Snow {
             true
         });
         for l in &ledges {
-            for (i, &height) in l.snow.iter().enumerate() {
-                if l.open[i] {
-                    column(buf, w, h, l.left + i as i32, l.top, height);
-                }
-            }
+            drifts(buf, w, h, l.left, l.top, &l.snow, Some(&l.open), t);
         }
 
         for f in &mut self.flakes {
