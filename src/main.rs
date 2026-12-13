@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
-use std::{cell::RefCell, mem, ptr, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
+mod ledges;
+
+use std::{cell::RefCell, collections::HashMap, mem, ptr, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Dwm::DwmFlush, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
@@ -28,6 +30,20 @@ fn work_floor(screen_h: i32) -> i32 {
         let mut work: RECT = mem::zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
         if work.bottom > 0 { work.bottom } else { screen_h }
+    }
+}
+
+fn column(buf: &mut [u32], w: i32, h: i32, x: i32, base: i32, height: f32) {
+    let top = base as f32 - height;
+    for y in (top.floor() as i32).max(0)..base.min(h) {
+        // верхний пиксель полупрозрачный, чтобы край был гладким
+        let a = ((y as f32 + 1.0 - top).clamp(0.0, 1.0) * 240.0) as u32;
+        if a > 0 {
+            // чем глубже, тем чуть синее
+            let shade = ((y as f32 - top) as u32).min(30);
+            let (r, g) = (a * (250 - shade) / 255, a * (252 - shade / 2) / 255);
+            buf[(y * w + x) as usize] = a << 24 | r << 16 | g << 8 | a;
+        }
     }
 }
 
@@ -90,6 +106,7 @@ struct Snow {
     drift: Vec<f32>, // высота снега в каждом столбце
     floor: i32,      // верх панели задач
     cursor_x: i32,
+    windows: HashMap<isize, Vec<f32>>,
     flakes: Vec<Flake>,
     pixels: *mut u32,
     dc: HDC,
@@ -132,9 +149,19 @@ impl Snow {
                 }
             }
             // выкопанное сгребаем вперёд по движению
-            for d in 21..=50 {
-                let i = (c.x + d * moved.signum()).clamp(0, w - 1) as usize;
-                self.drift[i] = (self.drift[i] + dug / 30.0).min(DRIFT_MAX);
+            for d in 21..w {
+                let i = c.x + d * moved.signum();
+                if dug <= 0.0 || i < 0 || i >= w {
+                    break;
+                }
+                let add = dug.min(DRIFT_MAX - self.drift[i as usize]).clamp(0.0, 6.0);
+                self.drift[i as usize] += add;
+                dug -= add;
+            }
+            // упёрлись в край экрана: возвращаем остаток под курсор
+            if dug > 0.0 {
+                let i = c.x.clamp(0, w - 1) as usize;
+                self.drift[i] += dug;
             }
         }
 
@@ -148,15 +175,13 @@ impl Snow {
             }
         }
         for (x, &height) in self.drift.iter().enumerate() {
-            let top = self.floor as f32 - height;
-            for y in top.floor() as i32..self.floor.min(h) {
-                // верхний пиксель полупрозрачный, чтобы край был гладким
-                let a = ((y as f32 + 1.0 - top).clamp(0.0, 1.0) * 240.0) as u32;
-                if y >= 0 && a > 0 {
-                    // чем глубже, тем чуть синее
-                    let shade = ((y as f32 - top) as u32).min(30);
-                    let (r, g, b) = (a * (250 - shade) / 255, a * (252 - shade / 2) / 255, a);
-                    buf[(y * w) as usize + x] = a << 24 | r << 16 | g << 8 | b;
+            column(buf, w, h, x as i32, self.floor, height);
+        }
+        let mut ledges = ledges::scan(&mut self.windows, w);
+        for l in &ledges {
+            for (i, &height) in l.snow.iter().enumerate() {
+                if l.open[i] {
+                    column(buf, w, h, l.left + i as i32, l.top, height);
                 }
             }
         }
@@ -165,7 +190,12 @@ impl Snow {
             // дальние снежинки медленнее, мельче и бледнее
             let sway = (t * f.freq + f.phase).sin() * 14.0 * f.depth;
             f.x = (f.x + (wind * f.depth + sway) * dt).rem_euclid(w as f32);
+            let from = f.y;
             f.y += (18.0 + 70.0 * f.depth) * dt;
+            if ledges.iter_mut().any(|l| l.catch(f.x, from, f.y, DRIFT_GROW * f.depth)) {
+                f.y = -10.0;
+                f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
+            }
             let col = (f.x as usize).min(self.drift.len() - 1);
             if f.y >= self.floor as f32 - self.drift[col] {
                 // легла в сугроб: добавляем горку и запускаем снежинку сверху
@@ -210,6 +240,10 @@ impl Snow {
                     put(buf, w, h, x0 as i32 + x, y0 as i32 + y, v * alpha / 255.0);
                 }
             }
+        }
+
+        for l in ledges {
+            l.save(&mut self.windows);
         }
 
         unsafe {
@@ -302,7 +336,7 @@ fn main() {
         }
         let now = Instant::now();
         SNOW.with(|s| {
-            *s.borrow_mut() = Some(Snow { cursor_x: 0, drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
+            *s.borrow_mut() = Some(Snow { windows: HashMap::new(), cursor_x: 0, drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
         });
 
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);

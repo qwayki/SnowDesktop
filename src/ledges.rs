@@ -1,0 +1,90 @@
+// Снег на верхних кромках обычных окон
+use std::{collections::HashMap, mem};
+use windows_sys::Win32::{Foundation::*, Graphics::Dwm::*, UI::WindowsAndMessaging::*};
+
+const MAX: f32 = 14.0;
+
+struct Win { hwnd: HWND, rect: RECT, ledge: bool }
+
+pub struct Ledge { pub left: i32, pub top: i32, pub snow: Vec<f32>, pub open: Vec<bool>, key: isize }
+
+unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let list = &mut *(lp as *mut Vec<Win>);
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return 1;
+    }
+    // скрытые UWP-окна и окна с других рабочих столов
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), 4);
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    // наш снег и чужие прозрачные оверлеи не считаются окнами
+    if cloaked != 0 || ex & WS_EX_TRANSPARENT != 0 {
+        return 1;
+    }
+    let mut r: RECT = mem::zeroed();
+    let size = mem::size_of::<RECT>() as u32;
+    if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, (&mut r as *mut RECT).cast(), size) < 0 {
+        GetWindowRect(hwnd, &mut r);
+    }
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let fullscreen = r.top <= 0 && r.bottom >= screen_h;
+    let ledge = IsZoomed(hwnd) == 0 && !fullscreen && ex & WS_EX_TOOLWINDOW == 0
+        && GetWindowTextLengthW(hwnd) > 0 && r.right - r.left >= 150 && r.top > 10;
+    list.push(Win { hwnd, rect: r, ledge });
+    1
+}
+
+// окна идут сверху вниз по z-порядку, поэтому всё раньше в списке перекрывает
+pub fn scan(store: &mut HashMap<isize, Vec<f32>>, screen_w: i32) -> Vec<Ledge> {
+    let mut wins: Vec<Win> = Vec::new();
+    unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
+    store.retain(|&k, _| unsafe { IsWindow(k as *mut _) } != 0);
+    let mut out = Vec::new();
+    for (n, win) in wins.iter().enumerate().filter(|(_, w)| w.ledge) {
+        let (left, right, top) = (win.rect.left.max(0), win.rect.right.min(screen_w), win.rect.top);
+        if right <= left {
+            continue;
+        }
+        let width = (right - left) as usize;
+        let mut open = vec![true; width];
+        for above in &wins[..n] {
+            let a = above.rect;
+            if a.top < top && a.bottom >= top || a.top == top {
+                let from = (a.left - left).clamp(0, width as i32) as usize;
+                let to = (a.right - left).clamp(0, width as i32) as usize;
+                open[from..to.max(from)].fill(false);
+            }
+        }
+        let key = win.hwnd as isize;
+        let mut snow = store.remove(&key).unwrap_or_default();
+        snow.resize(width, 0.0);
+        out.push(Ledge { left, top, snow, open, key });
+    }
+    out
+}
+
+impl Ledge {
+    // true, если снежинка легла на это окно
+    pub fn catch(&mut self, x: f32, from: f32, to: f32, grow: f32) -> bool {
+        let col = x as i32 - self.left;
+        if col < 0 || col as usize >= self.snow.len() || !self.open[col as usize] {
+            return false;
+        }
+        let surface = self.top as f32 - self.snow[col as usize];
+        if from >= surface || to < surface {
+            return false;
+        }
+        for d in -7i32..=7 {
+            let i = (col + d).clamp(0, self.snow.len() as i32 - 1) as usize;
+            // к краям окна сугроб тоньше
+            let edge = (i.min(self.snow.len() - 1 - i) as f32 / 12.0).min(1.0) * MAX;
+            let bump = grow * (1.0 - (d as f32 / 8.0).powi(2));
+            self.snow[i] = (self.snow[i] + bump).min(edge.max(2.0));
+        }
+        true
+    }
+
+    pub fn save(self, store: &mut HashMap<isize, Vec<f32>>) {
+        store.insert(self.key, self.snow);
+    }
+}
