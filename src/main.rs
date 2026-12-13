@@ -11,6 +11,7 @@ use windows_sys::Win32::{
 // Крутилки
 const COUNT: usize = 450;
 const WIND: f32 = 12.0;
+const CORNER: f32 = 8.0; // радиус скругления окон в Windows 11
 const DRIFT_MAX: f32 = 45.0; // предельная высота сугроба, px
 const DRIFT_GROW: f32 = 2.2; // сколько добавляет одна снежинка
 
@@ -43,9 +44,22 @@ fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], o
         }
         // склон, повёрнутый к свету, ярче, противоположный темнее
         let slope = (soft[(i + 4).min(soft.len() - 1)] - soft[i.saturating_sub(4)]).clamp(-4.0, 4.0) / 4.0;
-        let top = base as f32 - height;
-        for y in (top.floor() as i32).max(0)..base.min(h) {
-            let a = (y as f32 + 1.0 - top).clamp(0.0, 1.0) * 245.0;
+        // у окон (open задан) снег огибает скруглённый угол и сходит на нет
+        let (mut drop, mut height) = (0.0, height);
+        if open.is_some() {
+            let edge = i.min(soft.len() - 1 - i) as f32 + 0.5;
+            if edge < CORNER {
+                drop = CORNER - (CORNER * CORNER - (CORNER - edge).powi(2)).sqrt();
+            }
+            let k = (edge / (CORNER * 3.0)).min(1.0);
+            height *= k * (2.0 - k);
+        }
+        let bottom = base as f32 + drop;
+        let top = bottom - height;
+        for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(h) {
+            // доля пикселя между верхом и низом снега: края получаются гладкими
+            let cover = (y as f32 + 1.0).min(bottom) - (y as f32).max(top);
+            let a = cover.clamp(0.0, 1.0) * 245.0;
             if a < 1.0 {
                 continue;
             }
