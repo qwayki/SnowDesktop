@@ -4,7 +4,7 @@ use windows_sys::Win32::{Foundation::*, Graphics::Dwm::*, UI::WindowsAndMessagin
 
 const MAX: f32 = 14.0;
 
-struct Win { hwnd: HWND, rect: RECT, ledge: bool }
+struct Win { hwnd: HWND, rect: RECT, ledge: bool, cover: bool }
 
 // что лежало на окне в прошлом кадре
 pub struct Saved { pub left: i32, pub top: i32, pub snow: Vec<f32> }
@@ -33,13 +33,15 @@ unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
     let fullscreen = r.top <= 0 && r.bottom >= screen_h;
     let ledge = IsZoomed(hwnd) == 0 && !fullscreen && ex & WS_EX_TOOLWINDOW == 0
         && GetWindowTextLengthW(hwnd) > 0 && r.right - r.left >= 150 && r.top > 10;
-    list.push(Win { hwnd, rect: r, ledge });
+    // окно, поверх которого снег надо приглушить (не панель задач и не рабочий стол)
+    let cover = hwnd != GetShellWindow() && ex & WS_EX_TOOLWINDOW == 0 && GetWindowTextLengthW(hwnd) > 0;
+    list.push(Win { hwnd, rect: r, ledge, cover });
     1
 }
 
 // окна идут сверху вниз по z-порядку, поэтому всё раньше в списке перекрывает
 // второе значение: снег окон, которые закрыли, свернули или развернули
-pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Vec<Saved>) {
+pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Vec<Saved>, Vec<RECT>) {
     let mut wins: Vec<Win> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
     let mut out = Vec::new();
@@ -63,7 +65,28 @@ pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Ve
         snow.resize(width, 0.0);
         out.push(Ledge { left, top, snow, open, key });
     }
-    (out, store.drain().map(|(_, s)| s).collect())
+    let covers = wins.iter().filter(|w| w.cover).map(|w| w.rect).collect();
+    (out, store.drain().map(|(_, s)| s).collect(), covers)
+}
+
+// полноэкранная игра или видео: активное окно закрывает весь монитор
+pub fn fullscreen(screen_w: i32, screen_h: i32) -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), 16) as usize;
+        let name = String::from_utf16_lossy(&class[..len]);
+        if hwnd.is_null() || hwnd == GetShellWindow() || name == "WorkerW" || name == "Progman" {
+            return false;
+        }
+        // развёрнутое окно с заголовком это не полный экран
+        if IsZoomed(hwnd) != 0 && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
+            return false;
+        }
+        let mut r: RECT = mem::zeroed();
+        GetWindowRect(hwnd, &mut r);
+        r.left <= 0 && r.top <= 0 && r.right >= screen_w && r.bottom >= screen_h
+    }
 }
 
 impl Ledge {

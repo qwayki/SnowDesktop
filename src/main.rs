@@ -9,7 +9,7 @@ use windows_sys::Win32::{
 };
 
 // Крутилки
-const COUNT: usize = 450;
+const COUNT: usize = 200;
 const WIND: f32 = 12.0;
 const CORNER: f32 = 8.0; // радиус скругления окон в Windows 11
 const DRIFT_MAX: f32 = 45.0; // предельная высота сугроба, px
@@ -35,7 +35,7 @@ fn work_floor(screen_h: i32) -> i32 {
 }
 
 // один столбик сугроба: свет сверху-слева, синие тени в глубине, зерно и искры
-fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], open: Option<&[bool]>, t: f32) {
+fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], open: Option<&[bool]>, dim: Option<&[f32]>, t: f32) {
     let soft = smooth(snow);
     for (i, &height) in soft.iter().enumerate() {
         let x = left + i as i32;
@@ -54,12 +54,15 @@ fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], o
             let k = (edge / (CORNER * 3.0)).min(1.0);
             height *= k * (2.0 - k);
         }
+        // под окном сугроб ниже и прозрачнее
+        let k = dim.map_or(0.0, |d| d[i]);
+        height *= 1.0 - 0.55 * k;
         let bottom = base as f32 + drop;
         let top = bottom - height;
         for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(h) {
             // доля пикселя между верхом и низом снега: края получаются гладкими
             let cover = (y as f32 + 1.0).min(bottom) - (y as f32).max(top);
-            let a = cover.clamp(0.0, 1.0) * 245.0;
+            let a = cover.clamp(0.0, 1.0) * 245.0 * (1.0 - 0.5 * k);
             if a < 1.0 {
                 continue;
             }
@@ -184,6 +187,16 @@ impl Snow {
         // порывы: две волны с разными периодами
         let wind = WIND * ((t * 0.13).sin() + 0.5 * (t * 0.37).sin());
         let (w, h) = (self.w, self.h);
+        // в полноэкранном прячемся целиком и не тратим CPU
+        let hide = ledges::fullscreen(w, h);
+        unsafe {
+            if hide == (IsWindowVisible(hwnd) != 0) {
+                ShowWindow(hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+        }
+        if hide {
+            return;
+        }
         let buf = unsafe { std::slice::from_raw_parts_mut(self.pixels, (w * h) as usize) };
         buf.fill(0);
 
@@ -234,8 +247,14 @@ impl Snow {
                 self.drift[i + 1] += flow;
             }
         }
-        drifts(buf, w, h, 0, self.floor, &self.drift, None, t);
-        let (mut ledges, fallen) = ledges::scan(&mut self.windows, w);
+        let (mut ledges, fallen, mut covers) = ledges::scan(&mut self.windows, w);
+        // в режиме "за окнами" приглушать нечего
+        if !ON_TOP.load(Ordering::Relaxed) {
+            covers.clear();
+        }
+        let covered = |x: f32, y: f32| {
+            covers.iter().any(|r| x >= r.left as f32 && x < r.right as f32 && y >= r.top as f32 && y < r.bottom as f32)
+        };
         for old in fallen {
             for (i, part) in old.snow.chunks(3).enumerate() {
                 let amount: f32 = part.iter().sum();
@@ -275,8 +294,10 @@ impl Snow {
             }
             true
         });
+        let under: Vec<f32> = (0..w).map(|x| covered(x as f32, self.floor as f32 - 2.0) as u8 as f32).collect();
+        drifts(buf, w, h, 0, self.floor, &self.drift, None, Some(&smooth(&under)), t);
         for l in &ledges {
-            drifts(buf, w, h, l.left, l.top, &l.snow, Some(&l.open), t);
+            drifts(buf, w, h, l.left, l.top, &l.snow, Some(&l.open), None, t);
         }
 
         for f in &mut self.flakes {
@@ -300,7 +321,12 @@ impl Snow {
                 f.y = -10.0;
                 f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
             }
-            let alpha = 90.0 + 160.0 * f.depth;
+            // поверх окон каждая вторая снежинка, и та вполсилы
+            let over = covered(f.x, f.y);
+            if over && (f.phase * 100.0) as u32 % 2 == 0 {
+                continue;
+            }
+            let alpha = (90.0 + 160.0 * f.depth) * if over { 0.5 } else { 1.0 };
             if f.depth < 0.45 {
                 // дальние: мягкие точки
                 let r = 0.8 + 2.4 * f.depth * f.depth;
