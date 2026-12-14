@@ -47,7 +47,7 @@ pub unsafe fn add(snow: HWND) -> HWND {
     d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     d.uCallbackMessage = CLICK;
     d.hIcon = icon();
-    for (to, from) in d.szTip.iter_mut().zip(wide("Снег")) {
+    for (to, from) in d.szTip.iter_mut().zip(wide("SnowDesktop")) {
         *to = from;
     }
     Shell_NotifyIconW(NIM_ADD, &d);
