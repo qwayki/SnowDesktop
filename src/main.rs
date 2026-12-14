@@ -9,11 +9,13 @@ use windows_sys::Win32::{
 };
 
 // Крутилки
-const COUNT: usize = 200;
-const WIND: f32 = 12.0;
+const COUNT: usize = 120;
+const WIND: f32 = 5.0;
 const CORNER: f32 = 8.0; // радиус скругления окон в Windows 11
 const DRIFT_MAX: f32 = 45.0; // предельная высота сугроба, px
 const DRIFT_GROW: f32 = 2.2; // сколько добавляет одна снежинка
+const OVER_WINDOW: f32 = 0.5; // сколько снега остаётся поверх обычного окна
+const OVER_MAXIMIZED: f32 = 0.25; // и поверх развёрнутого на весь экран
 
 fn put(buf: &mut [u32], w: i32, h: i32, x: i32, y: i32, a: f32) {
     if x >= 0 && y >= 0 && x < w && y < h {
@@ -56,13 +58,13 @@ fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], o
         }
         // под окном сугроб ниже и прозрачнее
         let k = dim.map_or(0.0, |d| d[i]);
-        height *= 1.0 - 0.55 * k;
+        height *= 1.0 - 1.1 * k;
         let bottom = base as f32 + drop;
         let top = bottom - height;
         for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(h) {
             // доля пикселя между верхом и низом снега: края получаются гладкими
             let cover = (y as f32 + 1.0).min(bottom) - (y as f32).max(top);
-            let a = cover.clamp(0.0, 1.0) * 245.0 * (1.0 - 0.5 * k);
+            let a = cover.clamp(0.0, 1.0) * 245.0 * (1.0 - k);
             if a < 1.0 {
                 continue;
             }
@@ -168,7 +170,7 @@ struct Snow {
     drift: Vec<f32>, // высота снега в каждом столбце
     floor: i32,      // верх панели задач
     cursor_x: i32,
-    under: Vec<f32>, // насколько столбец нижнего сугроба приглушён окном, 0..1
+    under: Vec<f32>, // какая доля нижнего сугроба убрана окном в этом столбце, 0..1
     windows: HashMap<isize, ledges::Saved>,
     clumps: Vec<Clump>,
     flakes: Vec<Flake>,
@@ -253,8 +255,12 @@ impl Snow {
         if !ON_TOP.load(Ordering::Relaxed) {
             covers.clear();
         }
-        let covered = |x: f32, y: f32| {
-            covers.iter().any(|r| x >= r.left as f32 && x < r.right as f32 && y >= r.top as f32 && y < r.bottom as f32)
+        // доля видимого снега в точке; окна идут сверху вниз, решает самое верхнее
+        let visible = |x: f32, y: f32| {
+            covers
+                .iter()
+                .find(|(r, _)| x >= r.left as f32 && x < r.right as f32 && y >= r.top as f32 && y < r.bottom as f32)
+                .map_or(1.0, |&(_, zoomed)| if zoomed { OVER_MAXIMIZED } else { OVER_WINDOW })
         };
         for old in fallen {
             for (i, part) in old.snow.chunks(3).enumerate() {
@@ -298,7 +304,7 @@ impl Snow {
         // к новому значению подходим примерно за треть секунды, без скачков
         let step = dt / 0.3;
         for (x, k) in self.under.iter_mut().enumerate() {
-            let target = covered(x as f32, self.floor as f32 - 2.0) as u8 as f32;
+            let target = 1.0 - visible(x as f32, self.floor as f32 - 2.0);
             *k += (target - *k).clamp(-step, step);
         }
         drifts(buf, w, h, 0, self.floor, &self.drift, None, Some(&smooth(&self.under)), t);
@@ -314,7 +320,7 @@ impl Snow {
             let sway = (t * f.freq + f.phase).sin() * 14.0 * f.depth;
             f.x = (f.x + (wind * f.depth + sway) * dt).rem_euclid(w as f32);
             let from = f.y;
-            f.y += (18.0 + 70.0 * f.depth) * dt;
+            f.y += (12.0 + 40.0 * f.depth) * dt;
             if ledges.iter_mut().any(|l| l.catch(f.x, from, f.y, DRIFT_GROW * f.depth)) {
                 f.y = -10.0;
                 f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
@@ -330,12 +336,12 @@ impl Snow {
                 f.y = -10.0;
                 f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
             }
-            // поверх окон каждая вторая снежинка, и та вполсилы
-            let over = covered(f.x, f.y);
-            if over && (f.phase * 100.0) as u32 % 2 == 0 {
+            // поверх окон и снежинок меньше, и они бледнее: при 0.25 каждая четвёртая
+            let v = visible(f.x, f.y);
+            if v < 1.0 && (f.phase * 100.0) as u32 % (1.0 / v).round() as u32 != 1 {
                 continue;
             }
-            let alpha = (90.0 + 160.0 * f.depth) * if over { 0.5 } else { 1.0 };
+            let alpha = (60.0 + 120.0 * f.depth) * v;
             if f.depth < 0.45 {
                 // дальние: мягкие точки
                 let r = 0.8 + 2.4 * f.depth * f.depth;

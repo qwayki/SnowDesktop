@@ -4,7 +4,7 @@ use windows_sys::Win32::{Foundation::*, Graphics::Dwm::*, UI::WindowsAndMessagin
 
 const MAX: f32 = 14.0;
 
-struct Win { hwnd: HWND, rect: RECT, ledge: bool, cover: bool }
+struct Win { hwnd: HWND, rect: RECT, ledge: bool, cover: bool, zoomed: bool }
 
 // что лежало на окне в прошлом кадре
 pub struct Saved { pub age: f32, pub left: i32, pub top: i32, pub snow: Vec<f32> }
@@ -35,13 +35,15 @@ unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
         && GetWindowTextLengthW(hwnd) > 0 && r.right - r.left >= 150 && r.top > 10;
     // окно, поверх которого снег надо приглушить (не панель задач и не рабочий стол)
     let cover = hwnd != GetShellWindow() && ex & WS_EX_TOOLWINDOW == 0 && GetWindowTextLengthW(hwnd) > 0;
-    list.push(Win { hwnd, rect: r, ledge, cover });
+    let zoomed = IsZoomed(hwnd) != 0;
+    list.push(Win { hwnd, rect: r, ledge, cover, zoomed });
     1
 }
 
 // окна идут сверху вниз по z-порядку, поэтому всё раньше в списке перекрывает
 // второе значение: снег окон, которые закрыли, свернули или развернули
-pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Vec<Saved>, Vec<RECT>) {
+// третье: окна, поверх которых снег приглушаем, и развёрнуты ли они
+pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Vec<Saved>, Vec<(RECT, bool)>) {
     let mut wins: Vec<Win> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
     let mut out = Vec::new();
@@ -65,7 +67,7 @@ pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Ve
         snow.resize(width, 0.0);
         out.push(Ledge { age, left, top, snow, open, key });
     }
-    let covers = wins.iter().filter(|w| w.cover).map(|w| w.rect).collect();
+    let covers = wins.iter().filter(|w| w.cover).map(|w| (w.rect, w.zoomed)).collect();
     (out, store.drain().map(|(_, s)| s).collect(), covers)
 }
 
