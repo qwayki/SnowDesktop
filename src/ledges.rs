@@ -7,9 +7,9 @@ const MAX: f32 = 14.0;
 struct Win { hwnd: HWND, rect: RECT, ledge: bool, cover: bool, zoomed: bool }
 
 // что лежало на окне в прошлом кадре
-pub struct Saved { pub age: f32, pub left: i32, pub top: i32, pub snow: Vec<f32> }
+pub struct Saved { pub age: f32, pub left: i32, pub top: i32, pub snow: Vec<f32>, energy: f32, last: (i32, i32) }
 
-pub struct Ledge { pub age: f32, pub left: i32, pub top: i32, pub snow: Vec<f32>, pub open: Vec<bool>, key: isize }
+pub struct Ledge { pub age: f32, pub left: i32, pub top: i32, pub snow: Vec<f32>, pub open: Vec<bool>, key: isize, moved: (i32, i32), energy: f32, last: (i32, i32) }
 
 unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
     let list = &mut *(lp as *mut Vec<Win>);
@@ -64,9 +64,10 @@ pub fn scan(store: &mut HashMap<isize, Saved>) -> (Vec<Ledge>, Vec<Saved>, Vec<(
             }
         }
         let key = win.hwnd as isize;
-        let (age, mut snow) = store.remove(&key).map(|s| (s.age, s.snow)).unwrap_or_default();
-        snow.resize(width, 0.0);
-        out.push(Ledge { age, left, top, snow, open, key });
+        let mut old = store.remove(&key).unwrap_or(Saved { age: 0.0, left, top, snow: Vec::new(), energy: 0.0, last: (0, 0) });
+        old.snow.resize(width, 0.0);
+        let moved = (left - old.left, top - old.top);
+        out.push(Ledge { age: old.age, left, top, snow: old.snow, open, key, moved, energy: old.energy, last: old.last });
     }
     let covers = wins.iter().filter(|w| w.cover).map(|w| (w.rect, w.zoomed)).collect();
     (out, store.drain().map(|(_, s)| s).collect(), covers)
@@ -93,6 +94,30 @@ pub fn fullscreen(screen_w: i32, screen_h: i32) -> bool {
 }
 
 impl Ledge {
+    // трясут ли окно: если да, отдаёт слетевший снег и горизонтальный толчок
+    pub fn shake(&mut self, dt: f32) -> Option<(Vec<f32>, f32)> {
+        self.energy = (self.energy - 1.5 * dt).max(0.0);
+        let (dx, dy) = self.moved;
+        if dx * dx + dy * dy < 16 {
+            return None;
+        }
+        // разворот: движение против предыдущего
+        let turned = dx * self.last.0 + dy * self.last.1 < 0;
+        self.last = self.moved;
+        if !turned {
+            return None;
+        }
+        self.energy += 1.0;
+        if self.energy < 2.0 {
+            return None;
+        }
+        // каждый взмах сбрасывает половину
+        for v in &mut self.snow {
+            *v *= 0.5;
+        }
+        Some((self.snow.clone(), (dx as f32 * 8.0).clamp(-150.0, 150.0)))
+    }
+
     // true, если снежинка легла на это окно
     pub fn catch(&mut self, x: f32, from: f32, to: f32, grow: f32) -> bool {
         let col = x as i32 - self.left;
@@ -114,6 +139,6 @@ impl Ledge {
     }
 
     pub fn save(self, store: &mut HashMap<isize, Saved>) {
-        store.insert(self.key, Saved { age: self.age, left: self.left, top: self.top, snow: self.snow });
+        store.insert(self.key, Saved { age: self.age, left: self.left, top: self.top, snow: self.snow, energy: self.energy, last: self.last });
     }
 }

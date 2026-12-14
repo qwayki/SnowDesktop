@@ -171,6 +171,25 @@ fn sprite(r: f32, kind: usize, turn: usize) -> Sprite {
 // комок снега, осыпающийся с пропавшего окна
 struct Clump { x: f32, y: f32, vx: f32, vy: f32, r: f32, amount: f32 }
 
+// снег с окна разваливается на комки; kick задан, если окно встряхнули
+fn crumble(clumps: &mut Vec<Clump>, snow: &[f32], left: i32, top: i32, w: i32, kick: Option<f32>) {
+    for (i, part) in snow.chunks(3).enumerate() {
+        let amount: f32 = part.iter().sum();
+        let x = left + i as i32 * 3;
+        // то, что было за краем экрана, не должно сыпаться у края
+        if amount < 2.0 || x < 0 || x >= w {
+            continue;
+        }
+        let n = i as f32 * 2.4; // разброс без генератора случайных чисел
+        // стряхнутое стартует ниже кромки, чтобы не лечь обратно на то же окно
+        let (y, vx, vy) = match kick {
+            Some(kick) => (top as f32 + 2.0, kick + n.sin() * 40.0, 30.0 + n.cos().abs() * 60.0),
+            None => (top as f32 - amount / 6.0, n.sin() * 18.0, n.cos() * 40.0),
+        };
+        clumps.push(Clump { x: x as f32, y, vx, vy, r: (amount / 12.0).clamp(1.2, 3.5), amount });
+    }
+}
+
 struct Snow {
     sprites: Vec<Sprite>,
     drift: Vec<f32>, // высота снега в каждом столбце
@@ -275,29 +294,23 @@ impl Snow {
                 .map_or(1.0, |&(_, zoomed)| if zoomed { OVER_MAXIMIZED } else { OVER_WINDOW })
         };
         for old in fallen {
-            for (i, part) in old.snow.chunks(3).enumerate() {
-                let amount: f32 = part.iter().sum();
-                let x = old.left + i as i32 * 3;
-                // то, что было за краем экрана, не должно сыпаться у края
-                if amount < 2.0 || x < 0 || x >= w {
-                    continue;
-                }
-                let n = i as f32 * 2.4; // разброс без генератора случайных чисел
-                self.clumps.push(Clump {
-                    x: x as f32,
-                    y: old.top as f32 - amount / 6.0,
-                    vx: n.sin() * 18.0,
-                    vy: n.cos() * 40.0,
-                    r: (amount / 12.0).clamp(1.2, 3.5),
-                    amount,
-                });
+            crumble(&mut self.clumps, &old.snow, old.left, old.top, w, None);
+        }
+        for l in &mut ledges {
+            if let Some((snow, kick)) = l.shake(dt) {
+                crumble(&mut self.clumps, &snow, l.left, l.top, w, Some(kick));
             }
         }
         let (drift, under, floor) = (&mut self.drift, &self.under, self.floor as f32);
         self.clumps.retain_mut(|c| {
             c.vy += 600.0 * dt;
+            let from = c.y;
             c.x += c.vx * dt;
             c.y += c.vy * dt;
+            // по дороге вниз ложится на окна
+            if ledges.iter_mut().any(|l| l.catch(c.x, from, c.y, c.amount / 10.0)) {
+                return false;
+            }
             let col = (c.x as i32).clamp(0, w - 1);
             if c.y >= floor - drift[col as usize] * shrink(under[col as usize]) {
                 // упал: размазываем по сугробу
