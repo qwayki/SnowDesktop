@@ -59,7 +59,7 @@ fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], o
         }
         // под окном сугроб ниже и прозрачнее
         let k = dim.map_or(0.0, |d| d[i]);
-        height *= 1.0 - 1.1 * k;
+        height *= shrink(k);
         let bottom = base as f32 + drop;
         let top = bottom - height;
         for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(h) {
@@ -88,6 +88,11 @@ fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], o
             buf[(y * w + x) as usize] = (a as u32) << 24 | r << 16 | g << 8 | b;
         }
     }
+}
+
+// какая доля высоты сугроба остаётся видна под окном; k из under
+fn shrink(k: f32) -> f32 {
+    1.0 - 1.1 * k
 }
 
 fn noise(x: i32, y: i32) -> u32 {
@@ -220,7 +225,7 @@ impl Snow {
                 if i >= 0 && i < w {
                     // ямка круглая: по краям выше, чем под курсором
                     let keep = depth + (d as f32 / 20.0).powi(2) * 20.0;
-                    let extra = (self.drift[i as usize] - keep).max(0.0);
+                    let extra = (self.drift[i as usize] - keep / shrink(self.under[i as usize])).max(0.0);
                     self.drift[i as usize] -= extra;
                     dug += extra;
                 }
@@ -251,10 +256,16 @@ impl Snow {
                 self.drift[i + 1] += flow;
             }
         }
-        let (mut ledges, fallen, mut covers) = ledges::scan(&mut self.windows, w);
+        let (mut ledges, fallen, mut covers) = ledges::scan(&mut self.windows);
         // в режиме "за окнами" приглушать нечего
         if !ON_TOP.load(Ordering::Relaxed) {
             covers.clear();
+        }
+        // при развёрнутом окне приглушаем и над панелью задач, иначе снег пропадает на её краю
+        for (r, zoomed) in &mut covers {
+            if *zoomed && r.bottom > 0 && r.top < h {
+                (r.top, r.bottom) = (i32::MIN, i32::MAX);
+            }
         }
         // доля видимого снега в точке; окна идут сверху вниз, решает самое верхнее
         let visible = |x: f32, y: f32| {
@@ -266,12 +277,14 @@ impl Snow {
         for old in fallen {
             for (i, part) in old.snow.chunks(3).enumerate() {
                 let amount: f32 = part.iter().sum();
-                if amount < 2.0 {
+                let x = old.left + i as i32 * 3;
+                // то, что было за краем экрана, не должно сыпаться у края
+                if amount < 2.0 || x < 0 || x >= w {
                     continue;
                 }
                 let n = i as f32 * 2.4; // разброс без генератора случайных чисел
                 self.clumps.push(Clump {
-                    x: (old.left + i as i32 * 3) as f32,
+                    x: x as f32,
                     y: old.top as f32 - amount / 6.0,
                     vx: n.sin() * 18.0,
                     vy: n.cos() * 40.0,
@@ -280,13 +293,13 @@ impl Snow {
                 });
             }
         }
-        let (drift, floor) = (&mut self.drift, self.floor as f32);
+        let (drift, under, floor) = (&mut self.drift, &self.under, self.floor as f32);
         self.clumps.retain_mut(|c| {
             c.vy += 600.0 * dt;
             c.x += c.vx * dt;
             c.y += c.vy * dt;
             let col = (c.x as i32).clamp(0, w - 1);
-            if c.y >= floor - drift[col as usize] {
+            if c.y >= floor - drift[col as usize] * shrink(under[col as usize]) {
                 // упал: размазываем по сугробу
                 for d in -3..=3 {
                     let i = (col + d).clamp(0, w - 1) as usize;
@@ -327,7 +340,7 @@ impl Snow {
                 f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
             }
             let col = (f.x as usize).min(self.drift.len() - 1);
-            if f.y >= self.floor as f32 - self.drift[col] {
+            if f.y >= self.floor as f32 - self.drift[col] * shrink(self.under[col]) {
                 // легла в сугроб: добавляем горку и запускаем снежинку сверху
                 for d in -8i32..=8 {
                     let i = (col as i32 + d).clamp(0, w - 1) as usize;

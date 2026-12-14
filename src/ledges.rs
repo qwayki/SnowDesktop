@@ -43,12 +43,13 @@ unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
 // окна идут сверху вниз по z-порядку, поэтому всё раньше в списке перекрывает
 // второе значение: снег окон, которые закрыли, свернули или развернули
 // третье: окна, поверх которых снег приглушаем, и развёрнуты ли они
-pub fn scan(store: &mut HashMap<isize, Saved>, screen_w: i32) -> (Vec<Ledge>, Vec<Saved>, Vec<(RECT, bool)>) {
+pub fn scan(store: &mut HashMap<isize, Saved>) -> (Vec<Ledge>, Vec<Saved>, Vec<(RECT, bool)>) {
     let mut wins: Vec<Win> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
     let mut out = Vec::new();
     for (n, win) in wins.iter().enumerate().filter(|(_, w)| w.ledge) {
-        let (left, right, top) = (win.rect.left.max(0), win.rect.right.min(screen_w), win.rect.top);
+        // снег привязан к самому окну, даже если часть уехала за экран
+        let (left, right, top) = (win.rect.left, win.rect.right, win.rect.top);
         if right <= left {
             continue;
         }
