@@ -2,16 +2,13 @@
 use std::{mem, ptr, sync::atomic::Ordering};
 use windows_sys::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::Shell::*, UI::WindowsAndMessaging::*};
 
-use crate::{FLAKES, ON_TOP};
+use crate::{settings, wide, FLAKES, ON_TOP};
 
 const CLICK: u32 = WM_APP;
 const EXIT: usize = 1;
 const DESKTOP: usize = 2;
+const AUTOSTART: usize = 3;
 const AMOUNTS: [(usize, &str); 3] = [(60, "Мало снега"), (120, "Обычно"), (240, "Много")];
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 // значок рисуем той же снежинкой, что падает по экрану
 unsafe fn icon() -> HICON {
@@ -42,7 +39,11 @@ pub unsafe fn add(snow: HWND) -> HWND {
     let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 0, 0,
         ptr::null_mut(), ptr::null_mut(), instance, ptr::null());
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, snow as isize);
+    show(hwnd);
+    hwnd
+}
 
+unsafe fn show(hwnd: HWND) {
     let mut d = data(hwnd);
     d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     d.uCallbackMessage = CLICK;
@@ -51,7 +52,6 @@ pub unsafe fn add(snow: HWND) -> HWND {
         *to = from;
     }
     Shell_NotifyIconW(NIM_ADD, &d);
-    hwnd
 }
 
 pub unsafe fn remove(hwnd: HWND) {
@@ -67,6 +67,9 @@ unsafe fn menu(hwnd: HWND) {
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, check(!ON_TOP.load(Ordering::Relaxed)), DESKTOP, wide("Только на рабочем столе\tCtrl+Alt+D").as_ptr());
+    let auto = settings::autostart();
+    AppendMenuW(menu, check(auto), AUTOSTART, wide("Запускать с Windows").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, EXIT, wide("Выход\tCtrl+Alt+S").as_ptr());
 
     let mut c = POINT { x: 0, y: 0 };
@@ -83,7 +86,11 @@ unsafe fn menu(hwnd: HWND) {
         EXIT => PostQuitMessage(0),
         DESKTOP => crate::toggle_layer(snow),
         0 => {}
-        count => FLAKES.store(count, Ordering::Relaxed),
+        AUTOSTART => settings::set_autostart(!auto),
+        count => {
+            FLAKES.store(count, Ordering::Relaxed);
+            settings::save("flakes", count as u32);
+        }
     }
 }
 
@@ -91,6 +98,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         CLICK if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => menu(hwnd),
         WM_TIMER => crate::tick(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND),
+        // проводник перезапустился: возвращаем значок
+        _ if msg == RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) => show(hwnd),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0

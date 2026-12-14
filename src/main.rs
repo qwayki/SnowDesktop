@@ -1,12 +1,13 @@
 #![windows_subsystem = "windows"]
 
 mod ledges;
+mod settings;
 mod tray;
 
 use std::{cell::RefCell, collections::HashMap, mem, ptr, sync::atomic::{AtomicBool, AtomicUsize, Ordering}, time::{Duration, Instant}};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Dwm::DwmFlush, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
-    UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
+    System::Threading::CreateMutexW, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
 };
 
 // Крутилки
@@ -433,6 +434,11 @@ unsafe fn toggle_layer(hwnd: HWND) {
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
     }
     SetWindowPos(hwnd, z, 0, 0, 0, 0, flags);
+    settings::save("desktop_only", !top as u32);
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }
 
 fn tick(hwnd: HWND) {
@@ -460,6 +466,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn main() {
     unsafe {
+        // вторая копия молча выходит
+        CreateMutexW(ptr::null(), 0, wide("SnowDesktop.single").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
         SetProcessDPIAware();
         let instance = GetModuleHandleW(ptr::null());
         let class: Vec<u16> = "snow\0".encode_utf16().collect();
@@ -519,6 +530,14 @@ fn main() {
         RegisterHotKey(hwnd, 2, MOD_CONTROL | MOD_ALT, b'D' as u32);
 
         let tray = tray::add(hwnd);
+
+        // восстанавливаем выбор из прошлого запуска
+        if let Some(count) = settings::load("flakes") {
+            FLAKES.store(count as usize, Ordering::Relaxed);
+        }
+        if settings::load("desktop_only") == Some(1) {
+            toggle_layer(hwnd);
+        }
 
         let mut msg: MSG = mem::zeroed();
         loop {
