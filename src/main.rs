@@ -1,15 +1,16 @@
 #![windows_subsystem = "windows"]
 
 mod ledges;
+mod tray;
 
-use std::{cell::RefCell, collections::HashMap, mem, ptr, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
+use std::{cell::RefCell, collections::HashMap, mem, ptr, sync::atomic::{AtomicBool, AtomicUsize, Ordering}, time::{Duration, Instant}};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Dwm::DwmFlush, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
 };
 
 // Крутилки
-const COUNT: usize = 120;
+const COUNT: usize = 240; // максимум; сколько падает сейчас, выбирается в трее
 const WIND: f32 = 5.0;
 const CORNER: f32 = 8.0; // радиус скругления окон в Windows 11
 const DRIFT_MAX: f32 = 45.0; // предельная высота сугроба, px
@@ -315,7 +316,7 @@ impl Snow {
             drifts(buf, w, h, l.left, l.top, &grown, Some(&l.open), None, t);
         }
 
-        for f in &mut self.flakes {
+        for f in self.flakes.iter_mut().take(FLAKES.load(Ordering::Relaxed)) {
             // дальние снежинки медленнее, мельче и бледнее
             let sway = (t * f.freq + f.phase).sin() * 14.0 * f.depth;
             f.x = (f.x + (wind * f.depth + sway) * dt).rem_euclid(w as f32);
@@ -395,22 +396,36 @@ impl Snow {
 }
 
 static ON_TOP: AtomicBool = AtomicBool::new(true);
+static FLAKES: AtomicUsize = AtomicUsize::new(120);
+
+unsafe fn toggle_layer(hwnd: HWND) {
+    let top = !ON_TOP.fetch_xor(true, Ordering::Relaxed);
+    let z = if top { HWND_TOPMOST } else { HWND_BOTTOM };
+    // из topmost вниз надо уходить в два шага
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if !top {
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    }
+    SetWindowPos(hwnd, z, 0, 0, 0, 0, flags);
+}
+
+fn tick(hwnd: HWND) {
+    SNOW.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            // на 120+ Гц рисуем не каждый кадр, чтобы не жрать CPU
+            if s.last.elapsed() >= Duration::from_millis(12) {
+                s.frame(hwnd);
+            }
+        }
+    });
+}
 
 thread_local!(static SNOW: RefCell<Option<Snow>> = RefCell::new(None));
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // Ctrl+Alt+D: поверх всех окон <-> только на рабочем столе
-        WM_HOTKEY if wp == 2 => {
-            let top = !ON_TOP.fetch_xor(true, Ordering::Relaxed);
-            let z = if top { HWND_TOPMOST } else { HWND_BOTTOM };
-            // из topmost вниз надо уходить в два шага
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            if !top {
-                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-            }
-            SetWindowPos(hwnd, z, 0, 0, 0, 0, flags);
-        }
+        WM_HOTKEY if wp == 2 => toggle_layer(hwnd),
         WM_HOTKEY | WM_DESTROY => PostQuitMessage(0),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -477,10 +492,13 @@ fn main() {
         RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT, b'S' as u32);
         RegisterHotKey(hwnd, 2, MOD_CONTROL | MOD_ALT, b'D' as u32);
 
+        let tray = tray::add(hwnd);
+
         let mut msg: MSG = mem::zeroed();
         loop {
             while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
+                    tray::remove(tray);
                     return;
                 }
                 DispatchMessageW(&msg);
@@ -489,14 +507,7 @@ fn main() {
             if DwmFlush() < 0 {
                 std::thread::sleep(Duration::from_millis(15));
             }
-            SNOW.with(|s| {
-                if let Some(s) = s.borrow_mut().as_mut() {
-                    // на 120+ Гц рисуем не каждый кадр, чтобы не жрать CPU
-                    if s.last.elapsed() >= Duration::from_millis(12) {
-                        s.frame(hwnd);
-                    }
-                }
-            });
+            tick(hwnd);
         }
     }
 }
