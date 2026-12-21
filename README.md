@@ -2,7 +2,7 @@
 
 Снег на рабочем столе для Windows. Rust и чистый WinAPI.
 
-<!-- сюда гифку -->
+![SnowDesktop](assets/demo.gif)
 
 ## Что умеет
 
