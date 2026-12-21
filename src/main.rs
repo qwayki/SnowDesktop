@@ -250,21 +250,19 @@ impl Snow {
                     dug += extra;
                 }
             }
-            // выкопанное сгребаем вперёд по движению
-            for d in 21..w {
-                let i = c.x + d * moved.signum();
-                if dug <= 0.0 || i < 0 || i >= w {
-                    break;
+            // выкопанное сгребаем вперёд по движению, а что не влезло, назад
+            for dir in [moved.signum(), -moved.signum()] {
+                for d in 21..w {
+                    let i = c.x + d * dir;
+                    if dug <= 0.0 || i < 0 || i >= w {
+                        break;
+                    }
+                    let add = dug.min(DRIFT_MAX - self.drift[i as usize]).clamp(0.0, 6.0);
+                    self.drift[i as usize] += add;
+                    dug -= add;
                 }
-                let add = dug.min(DRIFT_MAX - self.drift[i as usize]).clamp(0.0, 6.0);
-                self.drift[i as usize] += add;
-                dug -= add;
             }
-            // упёрлись в край экрана: возвращаем остаток под курсор
-            if dug > 0.0 {
-                let i = c.x.clamp(0, w - 1) as usize;
-                self.drift[i] += dug;
-            }
+            // если места нет нигде, лишний снег просто пропадает
         }
 
         // осыпаем слишком крутые склоны
