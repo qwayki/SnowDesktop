@@ -15,7 +15,6 @@ use windows_sys::Win32::{
 const COUNT: usize = 240; // максимум; сколько падает сейчас, выбирается в трее
 const WIND: f32 = 5.0;
 const CORNER: f32 = 8.0; // радиус скругления окон в Windows 11
-const DRIFT_MAX: f32 = 45.0; // предельная высота сугроба, px
 const DRIFT_GROW: f32 = 2.2; // сколько добавляет одна снежинка
 const OVER_WINDOW: f32 = 0.5; // сколько снега остаётся поверх обычного окна
 const OVER_MAXIMIZED: f32 = 0.25; // и поверх развёрнутого на весь экран
@@ -233,6 +232,14 @@ impl Snow {
         // панель задач могли переставить на лету
         self.floor = work_floor(h);
 
+        // если предел убавили, лишнее плавно тает
+        let max = DRIFT.load(Ordering::Relaxed) as f32;
+        for v in &mut self.drift {
+            if *v > max {
+                *v = (*v - 30.0 * dt).max(max);
+            }
+        }
+
         // мышка разгребает сугроб; клики не перехватываем, только смотрим на курсор
         let mut c = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut c) };
@@ -258,7 +265,7 @@ impl Snow {
                     if dug <= 0.0 || i < 0 || i >= w {
                         break;
                     }
-                    let add = dug.min(DRIFT_MAX - self.drift[i as usize]).clamp(0.0, 6.0);
+                    let add = dug.min(max - self.drift[i as usize]).clamp(0.0, 6.0);
                     self.drift[i as usize] += add;
                     dug -= add;
                 }
@@ -316,7 +323,7 @@ impl Snow {
                 // упал: размазываем по сугробу
                 for d in -3..=3 {
                     let i = (col + d).clamp(0, w - 1) as usize;
-                    drift[i] = (drift[i] + c.amount / 7.0).min(DRIFT_MAX);
+                    drift[i] = (drift[i] + c.amount / 7.0).min(max.max(drift[i]));
                 }
                 return false;
             }
@@ -358,7 +365,7 @@ impl Snow {
                 for d in -8i32..=8 {
                     let i = (col as i32 + d).clamp(0, w - 1) as usize;
                     let bump = DRIFT_GROW * f.depth * (1.0 - (d as f32 / 9.0).powi(2));
-                    self.drift[i] = (self.drift[i] + bump).min(DRIFT_MAX);
+                    self.drift[i] = (self.drift[i] + bump).min(max.max(self.drift[i]));
                 }
                 f.y = -10.0;
                 f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
@@ -423,6 +430,7 @@ impl Snow {
 
 static ON_TOP: AtomicBool = AtomicBool::new(true);
 static FLAKES: AtomicUsize = AtomicUsize::new(120);
+static DRIFT: AtomicUsize = AtomicUsize::new(26); // предельная высота нижнего сугроба, px
 
 unsafe fn toggle_layer(hwnd: HWND) {
     let top = !ON_TOP.fetch_xor(true, Ordering::Relaxed);
@@ -533,6 +541,9 @@ fn main() {
         // восстанавливаем выбор из прошлого запуска
         if let Some(count) = settings::load("flakes") {
             FLAKES.store(count as usize, Ordering::Relaxed);
+        }
+        if let Some(height) = settings::load("drift") {
+            DRIFT.store(height as usize, Ordering::Relaxed);
         }
         if settings::load("desktop_only") == Some(1) {
             toggle_layer(hwnd);

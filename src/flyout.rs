@@ -5,26 +5,32 @@ use windows_sys::Win32::{
     UI::Controls::MARGINS, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
 };
 
-use crate::{settings, wide, FLAKES, ON_TOP};
+use crate::{settings, wide, DRIFT, FLAKES, ON_TOP};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Item { More, Amount(usize), Desktop, Autostart, Exit, Line }
+enum Item { More(&'static [Entry]), Amount(usize), Height(usize), Desktop, Autostart, Exit, Line }
 
 // пункт, значок, подпись, клавиши
 type Entry = (Item, &'static str, &'static str, &'static str);
 
 const MAIN: &[Entry] = &[
-    (Item::More, "\u{E9CA}", "Количество снега", ""),
+    (Item::More(AMOUNTS), "\u{E9CA}", "Количество снега", ""),
+    (Item::More(HEIGHTS), "\u{E74A}", "Высота сугробов", ""),
     (Item::Desktop, "\u{E7F4}", "Только на рабочем столе", "Ctrl+Alt+D"),
     (Item::Line, "", "", ""),
     (Item::Autostart, "\u{E768}", "Запускать с Windows", ""),
     (Item::Line, "", "", ""),
     (Item::Exit, "\u{E7E8}", "Выход", "Ctrl+Alt+S"),
 ];
-const SUB: &[Entry] = &[
+const AMOUNTS: &[Entry] = &[
     (Item::Amount(60), "", "Мало", ""),
     (Item::Amount(120), "", "Обычно", ""),
     (Item::Amount(240), "", "Много", ""),
+];
+const HEIGHTS: &[Entry] = &[
+    (Item::Height(14), "", "Низкие", ""),
+    (Item::Height(26), "", "Средние", ""),
+    (Item::Height(45), "", "Высокие", ""),
 ];
 // размеры при 100% масштабе
 const WIDTH: i32 = 310;
@@ -37,6 +43,8 @@ const MOUSE_LEAVE: u32 = 0x02A3;
 // что подсвечено в меню [0] и подменю [1]
 thread_local!(static HOVER: Cell<[usize; 2]> = Cell::new([usize::MAX; 2]));
 thread_local!(static CHILD: Cell<HWND> = Cell::new(ptr::null_mut()));
+// пункты открытого подменю
+thread_local!(static SUB: Cell<&'static [Entry]> = Cell::new(AMOUNTS));
 thread_local!(static ACRYLIC: Cell<bool> = Cell::new(false));
 
 unsafe fn px(v: i32) -> i32 {
@@ -52,7 +60,7 @@ unsafe fn level(hwnd: HWND) -> usize {
 }
 
 fn items(level: usize) -> &'static [Entry] {
-    if level == 0 { MAIN } else { SUB }
+    if level == 0 { MAIN } else { SUB.get() }
 }
 
 // верх и низ пункта
@@ -71,6 +79,7 @@ unsafe fn hit(list: &[Entry], y: i32) -> usize {
 fn checked(item: Item) -> bool {
     match item {
         Item::Amount(n) => FLAKES.load(Ordering::Relaxed) == n,
+        Item::Height(n) => DRIFT.load(Ordering::Relaxed) == n,
         Item::Desktop => !ON_TOP.load(Ordering::Relaxed),
         Item::Autostart => settings::autostart(),
         _ => false,
@@ -143,7 +152,7 @@ unsafe fn paint(hwnd: HWND) {
             }
             continue;
         }
-        let open = item == Item::More && !CHILD.get().is_null();
+        let open = matches!(item, Item::More(sub) if sub == SUB.get()) && !CHILD.get().is_null();
         if HOVER.get()[level] == n || open {
             // скруглённая подсветка со сглаженными углами
             let (l, r, rad) = (px(PAD) as f32, (w - px(PAD)) as f32, px(4) as f32);
@@ -166,9 +175,10 @@ unsafe fn paint(hwnd: HWND) {
         // включённая настройка показывает галочку вместо значка
         let (icon, color) = if checked(item) { ("\u{E73E}", accent) } else { (icon, fg) };
         put(icon, px(12), px(36), icons, color, DT_CENTER);
-        let right = if item == Item::More { w - px(36) } else if keys.is_empty() { w } else { w - px(86) };
+        let more = matches!(item, Item::More(_));
+        let right = if more { w - px(36) } else if keys.is_empty() { w } else { w - px(86) };
         put(name, px(44), right, label, fg, DT_LEFT);
-        if item == Item::More {
+        if more {
             put("\u{E76C}", w - px(34), w - px(12), small_icons(), dim, DT_CENTER);
         } else if !keys.is_empty() {
             put(keys, w - px(86), w - px(14), small, dim, DT_RIGHT);
@@ -214,10 +224,14 @@ unsafe fn choose(snow: HWND, item: Item) {
             FLAKES.store(n, Ordering::Relaxed);
             settings::save("flakes", n as u32);
         }
+        Item::Height(n) => {
+            DRIFT.store(n, Ordering::Relaxed);
+            settings::save("drift", n as u32);
+        }
         Item::Desktop => crate::toggle_layer(snow),
         Item::Autostart => settings::set_autostart(!settings::autostart()),
         Item::Exit => PostQuitMessage(0),
-        Item::More | Item::Line => {}
+        Item::More(_) | Item::Line => {}
     }
 }
 
@@ -240,11 +254,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             hover(n);
             if level == 0 && n < list.len() {
                 let child = CHILD.get();
-                if list[n].0 == Item::More && child.is_null() {
-                    submenu(hwnd, row(list, n).0);
-                } else if list[n].0 != Item::More && !child.is_null() {
+                let wanted = match list[n].0 {
+                    Item::More(sub) => Some(sub),
+                    _ => None,
+                };
+                // ушли с пункта: старое подменю закрываем
+                if !child.is_null() && wanted != Some(SUB.get()) {
                     DestroyWindow(child);
                     InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                if let Some(sub) = wanted {
+                    if CHILD.get().is_null() {
+                        SUB.set(sub);
+                        submenu(hwnd, row(list, n).0);
+                    }
                 }
             }
             let mut t = TRACKMOUSEEVENT { cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -253,7 +276,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         MOUSE_LEAVE => hover(usize::MAX),
         WM_LBUTTONUP => {
             let n = hit(list, y);
-            if n < list.len() && list[n].0 != Item::More {
+            if n < list.len() && !matches!(list[n].0, Item::More(_)) {
                 let snow = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                 // подменю закроется вместе с владельцем
                 DestroyWindow(if level == 0 { hwnd } else { GetWindow(hwnd, GW_OWNER) });
@@ -289,7 +312,7 @@ unsafe fn acrylic(hwnd: HWND) -> bool {
     };
     let f: unsafe extern "system" fn(HWND, *mut Attribute) -> BOOL = mem::transmute(f);
     // цвет 0xAABBGGRR: чем меньше первые два знака, тем прозрачнее
-    let color = if settings::light_theme() { 0xA0F9F9F9 } else { 0x80202020 };
+    let color = if settings::light_theme() { 0x30F9F9F9 } else { 0x30202020 };
     let mut accent = Accent { state: 4, flags: 2, color, animation: 0 };
     let mut attr = Attribute { id: 19, data: &mut accent, size: mem::size_of::<Accent>() };
     f(hwnd, &mut attr) != 0
@@ -333,7 +356,7 @@ unsafe fn submenu(menu: HWND, top: i32) {
     let mut r: RECT = mem::zeroed();
     GetWindowRect(menu, &mut r);
     let work = work_area();
-    let (w, h) = size(SUB, SUB_WIDTH);
+    let (w, h) = size(SUB.get(), SUB_WIDTH);
     // справа от меню, а если не влезает, слева
     let x = if r.right + w <= work.right { r.right - px(2) } else { r.left - w + px(2) };
     let y = (r.top + top - px(PAD)).min(work.bottom - h);
