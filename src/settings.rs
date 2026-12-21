@@ -53,3 +53,15 @@ pub fn set_autostart(on: bool) {
         }
     }
 }
+
+// тема панели задач: меню красим так же
+pub fn light_theme() -> bool {
+    let mut value = 0u32;
+    let mut size = 4u32;
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let err = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), wide("SystemUsesLightTheme").as_ptr(), RRF_RT_REG_DWORD,
+            ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size)
+    };
+    err == 0 && value == 1
+}

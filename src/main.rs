@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod flyout;
 mod ledges;
 mod settings;
 mod tray;
