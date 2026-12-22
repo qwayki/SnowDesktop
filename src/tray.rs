@@ -47,6 +47,8 @@ unsafe fn show(hwnd: HWND) {
         *to = from;
     }
     Shell_NotifyIconW(NIM_ADD, &d);
+    // трей хранит свою копию значка
+    DestroyIcon(d.hIcon);
 }
 
 pub unsafe fn remove(hwnd: HWND) {

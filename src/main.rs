@@ -29,6 +29,16 @@ fn put(buf: &mut [u32], w: i32, h: i32, x: i32, y: i32, a: f32) {
     }
 }
 
+// круглая мягкая точка
+fn dot(buf: &mut [u32], w: i32, h: i32, x: f32, y: f32, r: f32, alpha: f32) {
+    for py in (y - r - 1.0) as i32..=(y + r + 1.0) as i32 {
+        for px in (x - r - 1.0) as i32..=(x + r + 1.0) as i32 {
+            let d = (px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y);
+            put(buf, w, h, px, py, (r + 0.5 - d).clamp(0.0, 1.0) * alpha);
+        }
+    }
+}
+
 // низ рабочей области: там, где начинается панель задач снизу
 fn work_floor(screen_h: i32) -> i32 {
     unsafe {
@@ -39,8 +49,7 @@ fn work_floor(screen_h: i32) -> i32 {
 }
 
 // один столбик сугроба: свет сверху-слева, синие тени в глубине, зерно и искры
-fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, snow: &[f32], open: Option<&[bool]>, dim: Option<&[f32]>, t: f32) {
-    let soft = smooth(snow);
+fn drifts(buf: &mut [u32], w: i32, h: i32, left: i32, base: i32, soft: &[f32], open: Option<&[bool]>, dim: Option<&[f32]>, t: f32) {
     for (i, &height) in soft.iter().enumerate() {
         let x = left + i as i32;
         if x < 0 || x >= w || open.is_some_and(|o| !o[i]) {
@@ -102,17 +111,44 @@ fn noise(x: i32, y: i32) -> u32 {
 }
 
 // среднее по соседям: острые зубцы превращаются в округлые горки
-fn smooth(v: &[f32]) -> Vec<f32> {
+// два прохода; буферы переиспользуются, чтобы не выделять память каждый кадр
+fn smooth(src: &[f32], tmp: &mut Vec<f32>, out: &mut Vec<f32>) {
+    average(src, tmp);
+    average(tmp, out);
+}
+
+// скользящая сумма: на столбец одно сложение и одно вычитание
+fn average(src: &[f32], out: &mut Vec<f32>) {
     const R: usize = 7;
-    let pass = |v: &[f32]| -> Vec<f32> {
-        (0..v.len())
-            .map(|i| {
-                let part = &v[i.saturating_sub(R)..(i + R + 1).min(v.len())];
-                part.iter().sum::<f32>() / part.len() as f32
-            })
-            .collect()
-    };
-    pass(&pass(v))
+    let n = src.len();
+    out.clear();
+    let mut sum: f32 = src.iter().take(R).sum();
+    for i in 0..n {
+        if i + R < n {
+            sum += src[i + R];
+        }
+        if i > R {
+            sum -= src[i - R - 1];
+        }
+        let count = (i + R + 1).min(n) - i.saturating_sub(R);
+        out.push(sum / count as f32);
+    }
+}
+
+// осыпаем слишком крутые склоны; потоки считаются по значениям до осыпания,
+// поэтому влево и вправо снег съезжает одинаково
+fn settle(drift: &mut [f32]) {
+    let mut carry = 0.0;
+    for i in 0..drift.len().saturating_sub(1) {
+        let diff = drift[i] - drift[i + 1];
+        // коэффициент меньше 0.5, иначе соседние столбцы начинают дрожать
+        let flow = (diff.abs() - 0.8).max(0.0) * 0.35 * diff.signum();
+        drift[i] += carry - flow;
+        carry = flow;
+    }
+    if let Some(last) = drift.last_mut() {
+        *last += carry;
+    }
 }
 
 struct Rng(u32);
@@ -127,6 +163,13 @@ impl Rng {
 
 #[derive(Clone, Copy)]
 struct Flake { x: f32, y: f32, depth: f32, phase: f32, freq: f32 }
+
+impl Flake {
+    fn respawn(&mut self, w: f32) {
+        self.y = -10.0;
+        self.x = (self.x + self.phase * 997.0).rem_euclid(w);
+    }
+}
 
 // расстояние от точки до отрезка
 fn seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -191,6 +234,39 @@ fn crumble(clumps: &mut Vec<Clump>, snow: &[f32], left: i32, top: i32, w: i32, k
     }
 }
 
+// картинка на весь экран, в которую рисуем
+struct Surface { dc: HDC, bmp: HBITMAP, pixels: *mut u32 }
+
+impl Surface {
+    unsafe fn new(w: i32, h: i32) -> Option<Self> {
+        let mut info: BITMAPINFO = mem::zeroed();
+        info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        let mut bits = ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        SelectObject(dc, bmp);
+        Some(Self { dc, bmp, pixels: bits.cast() })
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            // сначала DC: пока битмап выбран в нём, он не удалится
+            DeleteDC(self.dc);
+            DeleteObject(self.bmp);
+        }
+    }
+}
+
 struct Snow {
     sprites: Vec<Sprite>,
     drift: Vec<f32>, // высота снега в каждом столбце
@@ -200,8 +276,12 @@ struct Snow {
     windows: HashMap<isize, ledges::Saved>,
     clumps: Vec<Clump>,
     flakes: Vec<Flake>,
-    pixels: *mut u32,
-    dc: HDC,
+    surface: Surface,
+    // рабочие буферы отрисовки
+    tmp: Vec<f32>,
+    soft: Vec<f32>,
+    dim: Vec<f32>,
+    grown: Vec<f32>,
     w: i32,
     h: i32,
     start: Instant,
@@ -226,7 +306,7 @@ impl Snow {
         if hide {
             return;
         }
-        let buf = unsafe { std::slice::from_raw_parts_mut(self.pixels, (w * h) as usize) };
+        let buf = unsafe { std::slice::from_raw_parts_mut(self.surface.pixels, (w * h) as usize) };
         buf.fill(0);
 
         // панель задач могли переставить на лету
@@ -240,7 +320,76 @@ impl Snow {
             }
         }
 
-        // мышка разгребает сугроб; клики не перехватываем, только смотрим на курсор
+        self.dig(max);
+        settle(&mut self.drift);
+        let (mut ledges, fallen, mut covers) = ledges::scan(&mut self.windows);
+        // в режиме "за окнами" приглушать нечего
+        if !ON_TOP.load(Ordering::Relaxed) {
+            covers.clear();
+        }
+        // при развёрнутом окне приглушаем и над панелью задач, иначе снег пропадает на её краю
+        for (r, zoomed) in &mut covers {
+            if *zoomed && r.bottom > 0 && r.top < h {
+                (r.top, r.bottom) = (i32::MIN, i32::MAX);
+            }
+        }
+        // доля видимого снега в точке; окна идут сверху вниз, решает самое верхнее
+        let visible = |x: f32, y: f32| {
+            covers
+                .iter()
+                .find(|(r, _)| x >= r.left as f32 && x < r.right as f32 && y >= r.top as f32 && y < r.bottom as f32)
+                .map_or(1.0, |&(_, zoomed)| if zoomed { OVER_MAXIMIZED } else { OVER_WINDOW })
+        };
+        for old in fallen {
+            crumble(&mut self.clumps, &old.snow, old.left, old.top, w, None);
+        }
+        for l in &mut ledges {
+            if let Some((snow, kick)) = l.shake(dt) {
+                crumble(&mut self.clumps, &snow, l.left, l.top, w, Some(kick));
+            }
+        }
+        self.fall_clumps(buf, &mut ledges, max, dt);
+        // к новому значению подходим примерно за треть секунды, без скачков
+        let step = dt / 0.3;
+        for (x, k) in self.under.iter_mut().enumerate() {
+            let target = 1.0 - visible(x as f32, self.floor as f32 - 2.0);
+            *k += (target - *k).clamp(-step, step);
+        }
+        smooth(&self.under, &mut self.tmp, &mut self.dim);
+        smooth(&self.drift, &mut self.tmp, &mut self.soft);
+        drifts(buf, w, h, 0, self.floor, &self.soft, None, Some(&self.dim), t);
+        for l in &mut ledges {
+            // на открывшемся окне шапка вырастает, а не выскакивает
+            l.age = (l.age + dt / 0.35).min(1.0);
+            let k = l.age * l.age;
+            self.grown.clear();
+            self.grown.extend(l.snow.iter().map(|v| v * k));
+            smooth(&self.grown, &mut self.tmp, &mut self.soft);
+            drifts(buf, w, h, l.left, l.top, &self.soft, Some(&l.open), None, t);
+        }
+
+        self.fall_flakes(buf, &mut ledges, &visible, max, wind, t, dt);
+
+        for l in ledges {
+            l.save(&mut self.windows);
+        }
+
+        unsafe {
+            let size = SIZE { cx: w, cy: h };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(hwnd, ptr::null_mut(), ptr::null(), &size, self.surface.dc, &src, 0, &blend, ULW_ALPHA);
+        }
+    }
+
+    // мышка разгребает сугроб; клики не перехватываем, только смотрим на курсор
+    fn dig(&mut self, max: f32) {
+        let (w, _) = (self.w, self.h);
         let mut c = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut c) };
         let moved = c.x - self.cursor_x;
@@ -272,42 +421,11 @@ impl Snow {
             }
             // если места нет нигде, лишний снег просто пропадает
         }
+    }
 
-        // осыпаем слишком крутые склоны
-        for i in 0..self.drift.len() - 1 {
-            let diff = self.drift[i] - self.drift[i + 1];
-            if diff.abs() > 0.8 {
-                let flow = (diff.abs() - 0.8) * 0.5 * diff.signum();
-                self.drift[i] -= flow;
-                self.drift[i + 1] += flow;
-            }
-        }
-        let (mut ledges, fallen, mut covers) = ledges::scan(&mut self.windows);
-        // в режиме "за окнами" приглушать нечего
-        if !ON_TOP.load(Ordering::Relaxed) {
-            covers.clear();
-        }
-        // при развёрнутом окне приглушаем и над панелью задач, иначе снег пропадает на её краю
-        for (r, zoomed) in &mut covers {
-            if *zoomed && r.bottom > 0 && r.top < h {
-                (r.top, r.bottom) = (i32::MIN, i32::MAX);
-            }
-        }
-        // доля видимого снега в точке; окна идут сверху вниз, решает самое верхнее
-        let visible = |x: f32, y: f32| {
-            covers
-                .iter()
-                .find(|(r, _)| x >= r.left as f32 && x < r.right as f32 && y >= r.top as f32 && y < r.bottom as f32)
-                .map_or(1.0, |&(_, zoomed)| if zoomed { OVER_MAXIMIZED } else { OVER_WINDOW })
-        };
-        for old in fallen {
-            crumble(&mut self.clumps, &old.snow, old.left, old.top, w, None);
-        }
-        for l in &mut ledges {
-            if let Some((snow, kick)) = l.shake(dt) {
-                crumble(&mut self.clumps, &snow, l.left, l.top, w, Some(kick));
-            }
-        }
+    // комки, осыпающиеся с окон
+    fn fall_clumps(&mut self, buf: &mut [u32], ledges: &mut [ledges::Ledge], max: f32, dt: f32) {
+        let (w, h) = (self.w, self.h);
         let (drift, under, floor) = (&mut self.drift, &self.under, self.floor as f32);
         self.clumps.retain_mut(|c| {
             c.vy += 600.0 * dt;
@@ -327,28 +445,14 @@ impl Snow {
                 }
                 return false;
             }
-            for py in (c.y - c.r - 1.0) as i32..=(c.y + c.r + 1.0) as i32 {
-                for px in (c.x - c.r - 1.0) as i32..=(c.x + c.r + 1.0) as i32 {
-                    let d = (px as f32 + 0.5 - c.x).hypot(py as f32 + 0.5 - c.y);
-                    put(buf, w, h, px, py, (c.r + 0.5 - d).clamp(0.0, 1.0) * 235.0);
-                }
-            }
+            dot(buf, w, h, c.x, c.y, c.r, 235.0);
             true
         });
-        // к новому значению подходим примерно за треть секунды, без скачков
-        let step = dt / 0.3;
-        for (x, k) in self.under.iter_mut().enumerate() {
-            let target = 1.0 - visible(x as f32, self.floor as f32 - 2.0);
-            *k += (target - *k).clamp(-step, step);
-        }
-        drifts(buf, w, h, 0, self.floor, &self.drift, None, Some(&smooth(&self.under)), t);
-        for l in &mut ledges {
-            // на открывшемся окне шапка вырастает, а не выскакивает
-            l.age = (l.age + dt / 0.35).min(1.0);
-            let grown: Vec<f32> = l.snow.iter().map(|v| v * l.age * l.age).collect();
-            drifts(buf, w, h, l.left, l.top, &grown, Some(&l.open), None, t);
-        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn fall_flakes(&mut self, buf: &mut [u32], ledges: &mut [ledges::Ledge], visible: &dyn Fn(f32, f32) -> f32, max: f32, wind: f32, t: f32, dt: f32) {
+        let (w, h) = (self.w, self.h);
         for f in self.flakes.iter_mut().take(FLAKES.load(Ordering::Relaxed)) {
             // дальние снежинки медленнее, мельче и бледнее
             let sway = (t * f.freq + f.phase).sin() * 14.0 * f.depth;
@@ -356,8 +460,7 @@ impl Snow {
             let from = f.y;
             f.y += (12.0 + 40.0 * f.depth) * dt;
             if ledges.iter_mut().any(|l| l.catch(f.x, from, f.y, DRIFT_GROW * f.depth)) {
-                f.y = -10.0;
-                f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
+                f.respawn(w as f32);
             }
             let col = (f.x as usize).min(self.drift.len() - 1);
             if f.y >= self.floor as f32 - self.drift[col] * shrink(self.under[col]) {
@@ -367,8 +470,7 @@ impl Snow {
                     let bump = DRIFT_GROW * f.depth * (1.0 - (d as f32 / 9.0).powi(2));
                     self.drift[i] = (self.drift[i] + bump).min(max.max(self.drift[i]));
                 }
-                f.y = -10.0;
-                f.x = (f.x + f.phase * 997.0).rem_euclid(w as f32);
+                f.respawn(w as f32);
             }
             // поверх окон и снежинок меньше, и они бледнее: при 0.25 каждая четвёртая
             let v = visible(f.x, f.y);
@@ -379,12 +481,7 @@ impl Snow {
             if f.depth < 0.45 {
                 // дальние: мягкие точки
                 let r = 0.8 + 2.4 * f.depth * f.depth;
-                for py in (f.y - r - 1.0) as i32..=(f.y + r + 1.0) as i32 {
-                    for px in (f.x - r - 1.0) as i32..=(f.x + r + 1.0) as i32 {
-                        let d = (px as f32 + 0.5 - f.x).hypot(py as f32 + 0.5 - f.y);
-                        put(buf, w, h, px, py, (r + 0.5 - d).clamp(0.0, 1.0) * alpha);
-                    }
-                }
+                dot(buf, w, h, f.x, f.y, r, alpha);
                 continue;
             }
             // ближние: настоящие снежинки, чем ближе, тем крупнее
@@ -409,25 +506,32 @@ impl Snow {
                 }
             }
         }
+    }
 
-        for l in ledges {
-            l.save(&mut self.windows);
+    // сменилось разрешение или основной монитор
+    fn resize(&mut self, hwnd: HWND) {
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        if (w, h) == (self.w, self.h) {
+            return;
         }
-
-        unsafe {
-            let size = SIZE { cx: w, cy: h };
-            let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(hwnd, ptr::null_mut(), ptr::null(), &size, self.dc, &src, 0, &blend, ULW_ALPHA);
+        let Some(surface) = (unsafe { Surface::new(w, h) }) else {
+            // не вышло: попробуем на следующем кадре
+            RESIZE.store(true, Ordering::Relaxed);
+            return;
+        };
+        (self.surface, self.w, self.h) = (surface, w, h);
+        self.drift.resize(w as usize, 0.0);
+        self.under.resize(w as usize, 0.0);
+        self.clumps.clear();
+        for f in &mut self.flakes {
+            f.x = f.x.rem_euclid(w as f32);
+            f.y = f.y.min(f.y.rem_euclid(h as f32));
         }
+        unsafe { SetWindowPos(hwnd, ptr::null_mut(), 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
 }
 
+static RESIZE: AtomicBool = AtomicBool::new(false);
 static ON_TOP: AtomicBool = AtomicBool::new(true);
 static FLAKES: AtomicUsize = AtomicUsize::new(120);
 static DRIFT: AtomicUsize = AtomicUsize::new(26); // предельная высота нижнего сугроба, px
@@ -453,6 +557,9 @@ fn tick(hwnd: HWND) {
         if let Some(s) = s.borrow_mut().as_mut() {
             // на 120+ Гц рисуем не каждый кадр, чтобы не жрать CPU
             if s.last.elapsed() >= Duration::from_millis(12) {
+                if RESIZE.swap(false, Ordering::Relaxed) {
+                    s.resize(hwnd);
+                }
                 s.frame(hwnd);
             }
         }
@@ -465,6 +572,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         // Ctrl+Alt+D: поверх всех окон <-> только на рабочем столе
         WM_HOTKEY if wp == 2 => toggle_layer(hwnd),
+        // пересоздаём буфер в главном цикле, а не посреди обработки сообщения
+        WM_DISPLAYCHANGE => RESIZE.store(true, Ordering::Relaxed),
         WM_HOTKEY | WM_DESTROY => PostQuitMessage(0),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -493,19 +602,10 @@ fn main() {
         let hwnd = CreateWindowExW(ex, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, w, h,
             ptr::null_mut(), ptr::null_mut(), instance, ptr::null());
 
-        let mut info: BITMAPINFO = mem::zeroed();
-        info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = w;
-        info.bmiHeader.biHeight = -h;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        let dc = CreateCompatibleDC(ptr::null_mut());
-        let mut bits = ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-        if hwnd.is_null() || bmp.is_null() {
+        let Some(surface) = Surface::new(w, h) else { return };
+        if hwnd.is_null() {
             return;
         }
-        SelectObject(dc, bmp);
 
         let floor = work_floor(h);
 
@@ -529,7 +629,7 @@ fn main() {
         }
         let now = Instant::now();
         SNOW.with(|s| {
-            *s.borrow_mut() = Some(Snow { clumps: Vec::new(), windows: HashMap::new(), cursor_x: 0, under: vec![0.0; w as usize], drift: vec![0.0; w as usize], floor, sprites, flakes, pixels: bits.cast(), dc, w, h, start: now, last: now })
+            *s.borrow_mut() = Some(Snow { clumps: Vec::new(), windows: HashMap::new(), cursor_x: 0, under: vec![0.0; w as usize], drift: vec![0.0; w as usize], floor, sprites, flakes, surface, tmp: Vec::new(), soft: Vec::new(), dim: Vec::new(), grown: Vec::new(), w, h, start: now, last: now })
         });
 
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
