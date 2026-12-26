@@ -77,10 +77,12 @@ pub fn scan(store: &mut HashMap<isize, Saved>) -> (Vec<Ledge>, Vec<Saved>, Vec<(
 pub fn fullscreen(screen_w: i32, screen_h: i32) -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
-        let mut class = [0u16; 16];
-        let len = GetClassNameW(hwnd, class.as_mut_ptr(), 16) as usize;
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), 64) as usize;
         let name = String::from_utf16_lossy(&class[..len]);
-        if hwnd.is_null() || hwnd == GetShellWindow() || name == "WorkerW" || name == "Progman" {
+        // оболочка Windows (превью на панели задач, Alt+Tab, Пуск) открывает окна на весь экран
+        const SHELL: [&str; 6] = ["WorkerW", "Progman", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging", "Windows.UI.Core.CoreWindow"];
+        if hwnd.is_null() || hwnd == GetShellWindow() || SHELL.contains(&name.as_str()) {
             return false;
         }
         // развёрнутое окно с заголовком это не полный экран

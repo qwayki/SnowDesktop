@@ -20,7 +20,7 @@ const MAIN: &[Entry] = &[
     (Item::Line, "", "", ""),
     (Item::Autostart, "\u{E768}", "Запускать с Windows", ""),
     (Item::Line, "", "", ""),
-    (Item::Exit, "\u{E7E8}", "Выход", "Ctrl+Alt+S"),
+    (Item::Exit, "\u{E7E8}", "Выход", ""),
 ];
 const AMOUNTS: &[Entry] = &[
     (Item::Amount(60), "", "Мало", ""),

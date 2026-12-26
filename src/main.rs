@@ -212,10 +212,11 @@ fn sprite(r: f32, kind: usize, turn: usize) -> Sprite {
     Sprite { side, a }
 }
 
-// комок снега, осыпающийся с пропавшего окна
-struct Clump { x: f32, y: f32, vx: f32, vy: f32, r: f32, amount: f32 }
+// снег, осыпающийся с окна: плотные комки и лёгкая пыль вокруг них
+// life: сколько секунд ещё живёт пыль; у комка бесконечность
+struct Clump { x: f32, y: f32, vx: f32, vy: f32, r: f32, amount: f32, drag: f32, life: f32 }
 
-// снег с окна разваливается на комки; kick задан, если окно встряхнули
+// снег с окна разваливается; kick задан, если окно встряхнули
 fn crumble(clumps: &mut Vec<Clump>, snow: &[f32], left: i32, top: i32, w: i32, kick: Option<f32>) {
     for (i, part) in snow.chunks(3).enumerate() {
         let amount: f32 = part.iter().sum();
@@ -224,13 +225,41 @@ fn crumble(clumps: &mut Vec<Clump>, snow: &[f32], left: i32, top: i32, w: i32, k
         if amount < 2.0 || x < 0 || x >= w {
             continue;
         }
-        let n = i as f32 * 2.4; // разброс без генератора случайных чисел
+        // разброс без генератора случайных чисел
+        let n = noise(x, top);
+        let r = |shift: u32| ((n >> shift) & 63) as f32 / 63.0;
         // стряхнутое стартует ниже кромки, чтобы не лечь обратно на то же окно
         let (y, vx, vy) = match kick {
-            Some(kick) => (top as f32 + 2.0, kick + n.sin() * 40.0, 30.0 + n.cos().abs() * 60.0),
-            None => (top as f32 - amount / 6.0, n.sin() * 18.0, n.cos() * 40.0),
+            Some(kick) => (top as f32 + 2.0, kick, 20.0),
+            None => (top as f32 - amount / 6.0, 0.0, -10.0),
         };
-        clumps.push(Clump { x: x as f32, y, vx, vy, r: (amount / 12.0).clamp(1.2, 3.5), amount });
+        // комок есть не в каждом столбике, иначе получается ровная строчка из шариков
+        let solid = n % 3 == 0;
+        if solid {
+            clumps.push(Clump { x: x as f32, y: y + r(0) * 4.0, vx: vx + (r(6) - 0.5) * 40.0, vy: vy + r(12) * 50.0,
+                r: 1.4 + r(18) * (amount / 14.0).min(2.6), amount: amount * 3.0, drag: 0.8, life: f32::INFINITY });
+        }
+        for k in 0..2 {
+            let s = k * 7;
+            clumps.push(Clump { x: x as f32 + r(s) * 3.0, y: y - r(s + 3) * 5.0, vx: vx * 0.6 + (r(s + 5) - 0.5) * 70.0, vy: vy + (r(s + 2) - 0.5) * 40.0,
+                r: 0.5 + r(s + 4) * 0.9, amount: 0.0, drag: 4.0 + r(s + 1) * 4.0, life: 0.5 + r(s + 6) * 1.1 });
+        }
+    }
+}
+
+// комок: сверху белый, снизу в синеву, как сугроб
+fn lump(buf: &mut [u32], w: i32, h: i32, x: f32, y: f32, r: f32, alpha: f32) {
+    for py in (y - r - 1.0) as i32..=(y + r + 1.0) as i32 {
+        for px in (x - r - 1.0) as i32..=(x + r + 1.0) as i32 {
+            let d = (px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y);
+            let a = (r + 0.5 - d).clamp(0.0, 1.0) * alpha;
+            if px < 0 || py < 0 || px >= w || py >= h || a < 1.0 || a as u32 <= buf[(py * w + px) as usize] >> 24 {
+                continue;
+            }
+            let shade = ((py as f32 + 0.5 - y) / r * 0.5 + 0.4).clamp(0.0, 1.0);
+            let [cr, cg, cb] = [255.0 - 75.0 * shade, 255.0 - 52.0 * shade, 255.0 - 18.0 * shade].map(|v: f32| (v * a / 255.0) as u32);
+            buf[(py * w + px) as usize] = (a as u32) << 24 | cr << 16 | cg << 8 | cb;
+        }
     }
 }
 
@@ -348,7 +377,7 @@ impl Snow {
                 crumble(&mut self.clumps, &snow, l.left, l.top, w, Some(kick));
             }
         }
-        self.fall_clumps(buf, &mut ledges, max, dt);
+        self.fall_clumps(buf, &mut ledges, &visible, max, dt);
         // к новому значению подходим примерно за треть секунды, без скачков
         let step = dt / 0.3;
         for (x, k) in self.under.iter_mut().enumerate() {
@@ -424,16 +453,23 @@ impl Snow {
     }
 
     // комки, осыпающиеся с окон
-    fn fall_clumps(&mut self, buf: &mut [u32], ledges: &mut [ledges::Ledge], max: f32, dt: f32) {
+    fn fall_clumps(&mut self, buf: &mut [u32], ledges: &mut [ledges::Ledge], visible: &dyn Fn(f32, f32) -> f32, max: f32, dt: f32) {
         let (w, h) = (self.w, self.h);
         let (drift, under, floor) = (&mut self.drift, &self.under, self.floor as f32);
         self.clumps.retain_mut(|c| {
-            c.vy += 600.0 * dt;
+            c.life -= dt;
+            if c.life <= 0.0 {
+                return false;
+            }
+            // сопротивление воздуха: пыль быстро тормозит и парит, комок падает
+            let slow = (-c.drag * dt).exp();
+            c.vx *= slow;
+            c.vy = c.vy * slow + 600.0 * dt;
             let from = c.y;
             c.x += c.vx * dt;
             c.y += c.vy * dt;
             // по дороге вниз ложится на окна
-            if ledges.iter_mut().any(|l| l.catch(c.x, from, c.y, c.amount / 10.0)) {
+            if c.vy > 0.0 && ledges.iter_mut().any(|l| l.catch(c.x, from, c.y, c.amount / 10.0)) {
                 return false;
             }
             let col = (c.x as i32).clamp(0, w - 1);
@@ -445,7 +481,11 @@ impl Snow {
                 }
                 return false;
             }
-            dot(buf, w, h, c.x, c.y, c.r, 235.0);
+            // поверх окон осыпь приглушается так же, как снежинки
+            let v = visible(c.x, c.y);
+            let fade = (c.life / 0.5).min(1.0);
+            let alpha = if c.amount > 0.0 { 240.0 } else { 170.0 } * fade * v;
+            lump(buf, w, h, c.x, c.y, c.r, alpha);
             true
         });
     }
@@ -574,7 +614,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_HOTKEY if wp == 2 => toggle_layer(hwnd),
         // пересоздаём буфер в главном цикле, а не посреди обработки сообщения
         WM_DISPLAYCHANGE => RESIZE.store(true, Ordering::Relaxed),
-        WM_HOTKEY | WM_DESTROY => PostQuitMessage(0),
+        WM_DESTROY => PostQuitMessage(0),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
@@ -633,7 +673,6 @@ fn main() {
         });
 
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT, b'S' as u32);
         RegisterHotKey(hwnd, 2, MOD_CONTROL | MOD_ALT, b'D' as u32);
 
         let tray = tray::add(hwnd);
