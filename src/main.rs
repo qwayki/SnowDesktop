@@ -345,7 +345,7 @@ impl Snow {
         let max = DRIFT.load(Ordering::Relaxed) as f32;
         for v in &mut self.drift {
             if *v > max {
-                *v = (*v - 30.0 * dt).max(max);
+                *v = (*v - 3.0 * dt).max(max);
             }
         }
 
@@ -425,30 +425,39 @@ impl Snow {
         self.cursor_x = c.x;
         if moved != 0 && c.x >= 0 && c.x < w && c.y < self.floor {
             let depth = (self.floor - c.y) as f32;
+            // снег упирается: быстрый взмах только срезает верх, медленный сгребает всё
+            let share = 0.3 / (1.0 + moved.abs() as f32 / 50.0);
             let mut dug = 0.0;
             for d in -20i32..=20 {
                 let i = c.x + d;
                 if i >= 0 && i < w {
                     // ямка круглая: по краям выше, чем под курсором
                     let keep = depth + (d as f32 / 20.0).powi(2) * 20.0;
-                    let extra = (self.drift[i as usize] - keep / shrink(self.under[i as usize])).max(0.0);
+                    let extra = (self.drift[i as usize] - keep / shrink(self.under[i as usize])).max(0.0) * share;
                     self.drift[i as usize] -= extra;
                     dug += extra;
                 }
             }
-            // выкопанное сгребаем вперёд по движению, а что не влезло, назад
-            for dir in [moved.signum(), -moved.signum()] {
-                for d in 21..w {
-                    let i = c.x + d * dir;
-                    if dug <= 0.0 || i < 0 || i >= w {
-                        break;
-                    }
-                    let add = dug.min(max - self.drift[i as usize]).clamp(0.0, 6.0);
-                    self.drift[i as usize] += add;
-                    dug -= add;
+            // выкопанное растёт валом впереди, а за краем экрана пропадает
+            for d in 21..90 {
+                let i = c.x + d * moved.signum();
+                if i < 0 || i >= w {
+                    dug = 0.0;
+                }
+                if dug <= 0.0 {
+                    break;
+                }
+                let add = dug.min(max * 1.6 - self.drift[i as usize]).clamp(0.0, 5.0);
+                self.drift[i as usize] += add;
+                dug -= add;
+            }
+            // вал полон: лишнее остаётся под курсором
+            if dug > 0.0 {
+                let (from, to) = ((c.x - 20).max(0), (c.x + 21).min(w));
+                for i in from..to {
+                    self.drift[i as usize] += dug / (to - from) as f32;
                 }
             }
-            // если места нет нигде, лишний снег просто пропадает
         }
     }
 
