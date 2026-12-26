@@ -2,16 +2,20 @@
 use std::{cell::Cell, mem, ptr, sync::atomic::Ordering};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute}, Graphics::Gdi::*, System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
-    UI::Controls::MARGINS, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
+    UI::Controls::MARGINS, UI::Shell::ShellExecuteW, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
 };
 
 use crate::{settings, wide, DRIFT, FLAKES, ON_TOP};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Item { More(&'static [Entry]), Amount(usize), Height(usize), Desktop, Autostart, Exit, Line }
+enum Item { More(&'static [Entry]), Amount(usize), Height(usize), Desktop, Autostart, About, Exit, Line }
 
 // пункт, значок, подпись, клавиши
 type Entry = (Item, &'static str, &'static str, &'static str);
+
+// версия берётся из Cargo.toml при сборке
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const REPO: &str = "https://github.com/qwayki/SnowDesktop";
 
 const MAIN: &[Entry] = &[
     (Item::More(AMOUNTS), "\u{E9CA}", "Количество снега", ""),
@@ -20,6 +24,7 @@ const MAIN: &[Entry] = &[
     (Item::Line, "", "", ""),
     (Item::Autostart, "\u{E768}", "Запускать с Windows", ""),
     (Item::Line, "", "", ""),
+    (Item::About, "", "SnowDesktop", VERSION),
     (Item::Exit, "\u{E7E8}", "Выход", ""),
 ];
 const AMOUNTS: &[Entry] = &[
@@ -92,6 +97,27 @@ fn blend(p: &mut u32, rgb: u32, a: u32) {
     *p = [0, 8, 16, 24].iter().fold(0, |out, &s| {
         out | (((src >> s & 255) * a + (*p >> s & 255) * (255 - a)) / 255) << s
     });
+}
+
+// официальный Invertocat (github.com/logos), прозрачность 64x64
+const GITHUB: &[u8; 64 * 64] = include_bytes!("github.a8");
+
+// рисует знак в квадрате side с центром (cx, cy), усредняя пиксели оригинала
+fn logo(buf: &mut [u32], w: i32, cx: i32, cy: i32, side: i32, rgb: u32) {
+    for y in 0..side {
+        for x in 0..side {
+            let span = |v: i32| (v * 64 / side) as usize..((v + 1) * 64 / side).max(v * 64 / side + 1) as usize;
+            let (mut sum, mut n) = (0, 0);
+            for sy in span(y) {
+                for sx in span(x) {
+                    sum += GITHUB[sy * 64 + sx] as u32;
+                    n += 1;
+                }
+            }
+            let i = (cy - side / 2 + y) * w + cx - side / 2 + x;
+            blend(&mut buf[i as usize], rgb, sum / n);
+        }
+    }
 }
 
 unsafe fn font(name: &str, size: i32) -> HFONT {
@@ -175,6 +201,10 @@ unsafe fn paint(hwnd: HWND) {
         // включённая настройка показывает галочку вместо значка
         let (icon, color) = if checked(item) { ("\u{E73E}", accent) } else { (icon, fg) };
         put(icon, px(12), px(36), icons, color, DT_CENTER);
+        if item == Item::About {
+            // знак GitHub не перекрашиваем: белый на тёмной теме, чёрный на светлой
+            logo(buf, w, px(24), (top + bottom) / 2, px(16), if light { 0x000000 } else { 0xFFFFFF });
+        }
         let more = matches!(item, Item::More(_));
         let right = if more { w - px(36) } else if keys.is_empty() { w } else { w - px(86) };
         put(name, px(44), right, label, fg, DT_LEFT);
@@ -230,6 +260,9 @@ unsafe fn choose(snow: HWND, item: Item) {
         }
         Item::Desktop => crate::toggle_layer(snow),
         Item::Autostart => settings::set_autostart(!settings::autostart()),
+        Item::About => {
+            ShellExecuteW(ptr::null_mut(), wide("open").as_ptr(), wide(REPO).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL);
+        }
         Item::Exit => PostQuitMessage(0),
         Item::More(_) | Item::Line => {}
     }
